@@ -42,6 +42,7 @@ Where an accepted plan goes:
 - A plan that establishes how components fit, or a design later work assumes: `architecture/`.
 - A plan that adds or changes one feature: `features/`.
 - A plan that changes how one component behaves: `components/`.
+- A plan about experiment analysis, load test results, or system measurement: `measurement/`.
 - A plan that is only a sequence of edits, with no decision beyond the code: nothing. The code is the record.
 
 One learning per decision. A plan is not a new file of its own.
@@ -73,6 +74,7 @@ Top-level directories are fixed. Do not invent a new one at the root; put new ma
 | `features/` | Incremental features and their raison d'être |
 | `incidents/` | Failure patterns and the lesson |
 | `operations/` | Live debugging, alerts, runbooks |
+| `measurement/` | Experiment analysis, load test results, system measurement |
 | `path-to-prod/` | CI/CD and how code reaches production |
 | `external/` | Customers who use the product, their expectations, API definitions, and SLAs |
 
@@ -105,6 +107,11 @@ operations/
 ├── MEMORY.md
 ├── common-alerts.md
 └── debugging-runbooks.md
+measurement/
+├── MEMORY.md
+├── experiment-analysis.md
+├── load-test-results.md
+└── system-measurement.md
 path-to-prod/
 ├── MEMORY.md
 ├── ci-cd.md

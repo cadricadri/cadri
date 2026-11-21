@@ -77,7 +77,7 @@ Push the portrait first, one learning at a time. Architecture before components 
 
 A new book has no files. Init does not publish a scaffold. Create the root `MEMORY.md` and each directory's `MEMORY.md` in the same push as the first lesson that needs them. Do not push a scaffold of empty indexes by itself. If a book already has files, read the root `MEMORY.md`, the directory indexes, and the topic files you will change, so you update a file instead of adding a near-duplicate.
 
-Team top-level directories are only `architecture/`, `components/`, `features/`, `incidents/`, `operations/`, `path-to-prod/`, and `external/`.
+Team top-level directories are only `architecture/`, `components/`, `features/`, `incidents/`, `operations/`, `measurement/`, `path-to-prod/`, and `external/`.
 
 When nothing was worth keeping, leave the books untouched and do not push.
 

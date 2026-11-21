@@ -51,6 +51,9 @@ Write a file when the repo supports it. Skip a file rather than invent it, and n
 - `external/customers.md` — who it is for and what they expect, taken from the README or docs. A vague tagline is not a customer list. Skip the file and report that.
 - `external/api-definitions.md` — when a public API exists. Summarize it. An OpenAPI dump is too long.
 - `path-to-prod/ci-cd.md` — when a real shipping path exists. Summarize how code is built and shipped.
+- `measurement/experiment-analysis.md` — when the repo documents how an experiment was read. What was compared, and what the result means.
+- `measurement/load-test-results.md` — when the repo documents a performance load test and its results. The command, what it measures, and how to read the result.
+- `measurement/system-measurement.md` — when the repo documents how the system is measured. The signal, and what a change in it means.
 
 `operations/` and `incidents/` come from sessions and runbooks, not from this pass.
 

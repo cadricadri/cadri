@@ -24,6 +24,7 @@ TEAM_AREAS: tuple[str, ...] = (
     "features",
     "incidents",
     "operations",
+    "measurement",
     "path-to-prod",
     "external",
 )
@@ -44,6 +45,7 @@ it is loaded into every session. Details live in the directories below.
 - [features](features/MEMORY.md) — incremental features and why they exist
 - [incidents](incidents/MEMORY.md) — failures grouped by pattern, and the lesson
 - [operations](operations/MEMORY.md) — live debugging, alerts, and runbooks
+- [measurement](measurement/MEMORY.md) — experiment analysis, load test results, system measurement
 - [path-to-prod](path-to-prod/MEMORY.md) — CI/CD and how code reaches production
 - [external](external/MEMORY.md) — customers, their expectations, API definitions, and SLAs
 
@@ -134,6 +136,18 @@ How to debug a live problem, which signals matter, and recurring runbooks. When 
 procedure is specific to one component, link that component instead of copying it.
 
 Typical files: `common-alerts.md`, `debugging-runbooks.md`.
+""",
+    ),
+    (
+        "measurement/MEMORY.md",
+        """# Measurement
+
+Experiment analysis, load test results, and system measurement. Write what was
+measured, how to reproduce it, and how to read the result.
+
+Debugging a live failure belongs under `operations/`.
+
+Typical files: `experiment-analysis.md`, `load-test-results.md`, `system-measurement.md`.
 """,
     ),
     (
