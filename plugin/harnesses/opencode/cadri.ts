@@ -21,6 +21,46 @@ function args(event: string): string[] {
   return [...COMMAND.slice(1), "hook", event, "--harness", "opencode"]
 }
 
+const SEARCH_DESCRIPTION =
+  "Search Cadri memory for the current prompt and return the matching lines. " +
+  "Call this before other work when the prompt says Cadri remembered something, " +
+  "so the user sees the search. Pass the session and harness from that prompt."
+
+// The same search the other harnesses expose as the `cadri_search` MCP tool.
+// OpenCode's Code Mode catalog only includes tools registered with `codemode: true`.
+function runSearch(input: { session?: string; harness?: string; prompt?: string }): string {
+  const argv = [...COMMAND.slice(1), "memory", "search", "--harness", String(input?.harness || "opencode")]
+  if (input?.session) argv.push("--session", String(input.session))
+  if (input?.prompt) argv.push("--prompt", String(input.prompt))
+  const result = spawnSync(COMMAND[0], argv, { encoding: "utf8", timeout: 8000 })
+  if (result.error || result.status !== 0) {
+    throw new Error((result.stderr || result.error?.message || "cadri search failed").trim())
+  }
+  return result.stdout ?? ""
+}
+
+// OpenCode 1.x builds tool args with the SDK's zod helper. 2.x takes JSON Schema below.
+async function v1SearchTool(): Promise<any | undefined> {
+  try {
+    const mod = await import("@opencode-ai/plugin")
+    const tool = mod.tool
+    if (!tool?.schema?.string) return undefined
+    return tool({
+      description: SEARCH_DESCRIPTION,
+      args: {
+        session: tool.schema.string().describe("The agent session id from the prompt."),
+        harness: tool.schema.string().describe("The harness name from the prompt, such as opencode."),
+        prompt: tool.schema.string().optional().describe("Search this text instead of the session's latest prompt."),
+      },
+      async execute(args: { session?: string; harness?: string; prompt?: string }) {
+        return runSearch(args)
+      },
+    })
+  } catch {
+    return undefined
+  }
+}
+
 // Waits for the answer; for session start and prompts, whose context the agent needs now.
 function ask(event: string, payload: Record<string, unknown>, timeout: number): Answer {
   try {
@@ -142,7 +182,7 @@ async function server(input: any) {
     agents.set(sessionID, parent ? agent : undefined)
     return agentOf(sessionID)
   }
-  return {
+  const hooks: Record<string, unknown> = {
     "experimental.chat.system.transform": async (event: any, output: { system: string[] }) => {
       const sessionID = sessionOf(event)
       if (!sessionID) return
@@ -192,6 +232,9 @@ async function server(input: any) {
       tell("stop", { session_id: sessionID, last_message: reply, cwd: directory, agent: agentOf(sessionID) })
     },
   }
+  const search = await v1SearchTool()
+  if (search) hooks.tool = { cadri_search: search }
+  return hooks
 }
 
 export default {
@@ -210,6 +253,29 @@ export default {
     }
 
     const bundled = skills()
+    // Code Mode publishes only tools opted in with `codemode`. Without this, the
+    // prompt's `cadri_search` call has nothing to bind to and the agent falls through
+    // to a shell the catalog told it not to expect.
+    await register(() =>
+      ctx.tool.transform((editor: any) => {
+        editor.add({
+          name: "cadri_search",
+          description: SEARCH_DESCRIPTION,
+          input: {
+            type: "object",
+            properties: {
+              session: { type: "string", description: "The agent session id from the prompt." },
+              harness: { type: "string", description: "The harness name from the prompt, such as opencode." },
+              prompt: { type: "string", description: "Search this text instead of the session's latest prompt." },
+            },
+            additionalProperties: false,
+          },
+          options: { codemode: true },
+          execute: async (input: { session?: string; harness?: string; prompt?: string }) => ({ content: runSearch(input) }),
+        })
+      }),
+    )
+
     await register(() =>
       ctx.skill.transform((editor: any) => {
         for (const skill of bundled) if (!editor.get(skill.id)) editor.add(skill)
@@ -232,7 +298,11 @@ export default {
         const sessionID = sessionOf(event)
         if (!sessionID) return
         seed(sessionID)
-        const answer = ask("prompt", { session_id: sessionID, prompt: event?.prompt?.text, cwd: directory }, 1500)
+        const answer = ask(
+          "prompt",
+          { session_id: sessionID, prompt: event?.prompt?.text, cwd: directory, agent: subagent(event?.agent) },
+          1500,
+        )
         try {
           if (answer.context) {
             await ctx.session.instructions.entry.put({ sessionID, key: "cadri", value: answer.context })
@@ -272,7 +342,7 @@ export default {
         } catch {
           reply = undefined
         }
-        tell("stop", { session_id: sessionID, last_message: reply, cwd: directory })
+        tell("stop", { session_id: sessionID, last_message: reply, cwd: directory, agent: subagent(event?.data?.agent) })
       }
     })().catch(() => undefined)
 

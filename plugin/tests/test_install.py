@@ -128,6 +128,8 @@ class BundleTests(InstallTestCase):
         plugin = (dist / "opencode/cadri.ts").read_text()
         self.assertIn('(["$HOME/.cadri/bin/cadri"] as string[])', plugin)
         self.assertIn('expand("$HOME/.cadri/plugins/opencode/skills")', plugin)
+        self.assertIn('name: "cadri_search"', plugin)
+        self.assertIn("codemode: true", plugin)
 
     def test_shim_runs_this_checkout(self):
         shim = bundles.write_shim()
@@ -628,6 +630,9 @@ class OpenCodeInstallTests(InstallTestCase):
         fake.write_text(
             f"#!{sys.executable}\n"
             "import json, sys\n"
+            "if 'search' in sys.argv:\n"
+            "    print('remembered')\n"
+            "    raise SystemExit(0)\n"
             "event = sys.argv[sys.argv.index('hook') + 1]\n"
             "payload = json.loads(sys.stdin.read() or '{}')\n"
             f"open({str(log)!r}, 'a').write(json.dumps({{'event': event, 'payload': payload}}) + '\\n')\n"
@@ -644,7 +649,7 @@ class OpenCodeInstallTests(InstallTestCase):
         driver = self.home / "driver.mjs"
         driver.write_text(
             "const { default: plugin } = await import(process.argv[2])\n"
-            "const hooks = {}, puts = [], skills = []\n"
+            "const hooks = {}, puts = [], skills = [], tools = []\n"
             "const handle = { dispose: async () => {} }\n"
             "const ctx = {\n"
             "  location: { directory: '/work' },\n"
@@ -654,10 +659,14 @@ class OpenCodeInstallTests(InstallTestCase):
             "    instructions: { entry: { put: async (e) => puts.push(e), remove: async () => {} } },\n"
             "    context: async () => [{ role: 'assistant', parts: [{ type: 'text', text: 'done' }] }],\n"
             "  },\n"
-            "  tool: { hook: async (name, fn) => { hooks['tool.' + name] = fn; return handle } },\n"
+            "  tool: {\n"
+            "    hook: async (name, fn) => { hooks['tool.' + name] = fn; return handle },\n"
+            "    transform: async (fn) => { fn({ add: (tool) => tools.push(tool) }); return handle },\n"
+            "  },\n"
             "  event: { subscribe: async function* () { yield { type: 'session.execution.succeeded', data: { sessionID: 's1' } } } },\n"
             "}\n"
             "const dispose = await plugin.setup(ctx)\n"
+            "const searched = await tools[0].execute({ session: 's1', harness: 'opencode', prompt: 'billing' })\n"
             "const first = { sessionID: 's1', agent: 'build', system: [] }\n"
             "const second = { sessionID: 's1', agent: 'build', system: [] }\n"
             "hooks.context(first); hooks.context(second)\n"
@@ -665,7 +674,7 @@ class OpenCodeInstallTests(InstallTestCase):
             "hooks['tool.execute.after']({ tool: 'edit', input: { filePath: '/work/a.md' }, sessionID: 's1' })\n"
             "await new Promise((r) => setTimeout(r, 50))\n"
             "await dispose()\n"
-            "console.log(JSON.stringify({ skills, system: [first.system, second.system], puts }))\n"
+            "console.log(JSON.stringify({ skills, system: [first.system, second.system], puts, search: { name: tools[0].name, codemode: tools[0].options.codemode, content: searched.content } }))\n"
         )
         result = subprocess.run([node, str(driver), str(plugin)], capture_output=True, text=True, timeout=60, env=self.env())
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -674,6 +683,9 @@ class OpenCodeInstallTests(InstallTestCase):
         seed = [{"type": "text", "text": "CTX-session-start"}]
         self.assertEqual(out["system"], [seed, seed])
         self.assertEqual(out["puts"], [{"sessionID": "s1", "key": "cadri", "value": "CTX-prompt"}])
+        self.assertEqual(out["search"]["name"], "cadri_search")
+        self.assertTrue(out["search"]["codemode"])
+        self.assertEqual(out["search"]["content"].strip(), "remembered")
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and (not log.exists() or len(log.read_text().splitlines()) < 4):
             time.sleep(0.1)
