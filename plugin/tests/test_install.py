@@ -44,6 +44,10 @@ class InstallTestCase(PluginTestCase):
         for key in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "CADRI_HOME"):
             os.environ.pop(key, None)
 
+    def memory_commands(self, *before: str) -> list[str]:
+        binary = (self.home / ".cadri" / "bin" / "cadri").as_posix()
+        return [*before, "cadri memory", "~/.cadri/bin/cadri memory", f"{binary} memory"]
+
     def read(self, relative: str) -> dict:
         return json.loads((self.home / relative).read_text(encoding="utf-8"))
 
@@ -265,7 +269,7 @@ class CursorInstallTests(InstallTestCase):
         self.assertIn(str(self.home / ".cadri/bin/cadri"), self.command("stop"))
         sandbox = self.read(".cursor/sandbox.json")
         self.assertEqual(sandbox["additionalReadwritePaths"], [cadri_home().as_posix()])
-        self.assertEqual(self.read(".cursor/permissions.json"), {"terminalAllowlist": ["cadri memory"]})
+        self.assertEqual(self.read(".cursor/permissions.json"), {"terminalAllowlist": self.memory_commands()})
 
         bundles.uninstall(self.home)
         self.assertFalse(self.plugin().exists())
@@ -289,7 +293,7 @@ class CursorInstallTests(InstallTestCase):
         self.assertIn("replaces the command allowlist", line)
         self.assertEqual(
             self.read(".cursor/permissions.json")["terminalAllowlist"],
-            ["git", "npm", "cadri memory"],
+            self.memory_commands("git", "npm"),
         )
         bundles.uninstall(self.home)
         self.assertFalse((self.home / ".cursor/permissions.json").exists())
@@ -299,7 +303,7 @@ class CursorInstallTests(InstallTestCase):
         self.install("cursor")
         self.assertEqual(
             self.read(".cursor/permissions.json"),
-            {"mcpAllowlist": ["linear"], "terminalAllowlist": ["git", "cadri memory"]},
+            {"mcpAllowlist": ["linear"], "terminalAllowlist": self.memory_commands("git")},
         )
         bundles.uninstall(self.home)
         self.assertEqual(
@@ -307,11 +311,14 @@ class CursorInstallTests(InstallTestCase):
             {"mcpAllowlist": ["linear"], "terminalAllowlist": ["git"]},
         )
 
-    def test_an_allowlist_that_already_covers_cadri_is_left_alone(self):
+    def test_a_bare_cadri_prefix_still_needs_the_shim_path(self):
         self.cursor_settings(["git", "cadri"])
         [line] = self.install("cursor")
-        self.assertNotIn("permissions.json", line)
-        self.assertFalse((self.home / ".cursor/permissions.json").exists())
+        self.assertIn("permissions.json", line)
+        self.assertEqual(
+            self.read(".cursor/permissions.json")["terminalAllowlist"],
+            self.memory_commands("git", "cadri"),
+        )
 
     def test_a_permissions_file_with_comments_is_left_alone(self):
         path = self.write(".cursor/permissions.json", '{ "terminalAllowlist": ["git"] } // kept\n')

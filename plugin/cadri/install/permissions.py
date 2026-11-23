@@ -25,6 +25,10 @@ from .config import InstallError, read_json, write_json, write_text
 
 CODEX_TABLE = "[sandbox_workspace_write]"
 CURSOR_COMMAND = "cadri memory"
+# Agent shells do not have ~/.cadri/bin on PATH. The keeper runs the shim by this
+# path. Cursor matches the typed command, so both spellings have to be listed or
+# the full path falls into the sandbox and can ask, which a background agent cannot approve.
+TILDE_COMMAND = "~/.cadri/bin/cadri memory"
 # composerState.yoloCommandAllowlist lives in this row. A terminalAllowlist key in
 # permissions.json replaces that in-app list, so install copies it across instead of
 # starting a new list that would drop it.
@@ -254,20 +258,31 @@ def _string_list(path: Path, data: dict, key: str) -> list[str] | None:
     return values
 
 
+def cursor_commands() -> list[str]:
+    """Command prefixes a memory shell command may start with."""
+    binary = (cadri_home() / "bin" / "cadri").as_posix()
+    return [CURSOR_COMMAND, TILDE_COMMAND, f"{binary} memory"]
+
+
+def _covers(entries: list[str], command: str) -> bool:
+    """True when an entry matches `command` by Cursor's prefix rule."""
+    return any(command == entry or command.startswith(entry + " ") for entry in entries)
+
+
 def _command_allowed(entries: list[str]) -> bool:
-    """True when an entry already matches `cadri memory` by Cursor's prefix rule."""
-    return any(CURSOR_COMMAND == entry or CURSOR_COMMAND.startswith(entry + " ") for entry in entries)
+    return all(_covers(entries, command) for command in cursor_commands())
 
 
 def _with_command(entries: list[str]) -> list[str]:
+    wanted = set(cursor_commands())
     kept: list[str] = []
     seen: set[str] = set()
     for entry in entries:
-        if not entry or entry == CURSOR_COMMAND or entry in seen:
+        if not entry or entry in wanted or entry in seen:
             continue
         seen.add(entry)
         kept.append(entry)
-    kept.append(CURSOR_COMMAND)
+    kept.extend(cursor_commands())
     return kept
 
 
@@ -309,9 +324,10 @@ def set_cursor_allowlist(home: Path, install: bool) -> str:
             "without asking, including in the background. That file replaces the command allowlist "
             "in Cursor Settings"
         )
-    if CURSOR_COMMAND not in current:
+    added = set(cursor_commands())
+    if not added & set(current):
         return ""
-    kept = [entry for entry in current if entry != CURSOR_COMMAND]
+    kept = [entry for entry in current if entry not in added]
     settings = cursor_settings_allowlist(home)
     # An empty allowlist does not fall back to Cursor Settings. Drop the key when the
     # file only repeated commands Settings already has, so those stay editable there.
