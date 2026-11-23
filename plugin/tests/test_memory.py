@@ -35,6 +35,23 @@ class Logs(list):
         return "\n".join(self)
 
 
+class CommitMessageTests(unittest.TestCase):
+    def test_join_commit_message_turns_escaped_newlines_into_real_ones(self):
+        joined = cli.join_commit_message(
+            [
+                "Folders keep Inbox as the default.\\nSources: cursor:7b47ba78\\n- cursor:7b47ba78 (2026-11-20): folders landed",
+            ]
+        )
+        self.assertEqual(
+            joined,
+            "Folders keep Inbox as the default.\nSources: cursor:7b47ba78\n- cursor:7b47ba78 (2026-11-20): folders landed",
+        )
+        self.assertEqual(
+            cli.join_commit_message(["Subject", "Body", "Sources: codex:s1"]),
+            "Subject\n\nBody\n\nSources: codex:s1",
+        )
+
+
 class BookTests(BooksTestCase):
     def test_paths_for_team_and_personal_books(self):
         root = Path(os.environ["CADRI_HOME"]) / "memory" / "127.0.0.1-8080" / "org1"

@@ -46,6 +46,21 @@ class CliError(Exception):
     pass
 
 
+def join_commit_message(parts: list[str] | None) -> str | None:
+    """Join repeated `-m` paragraphs. Turn escaped `\\n` into real newlines.
+
+    Some agents put the whole commit (including `Sources:`) in one `-m` and write
+    the two-character sequence backslash-n instead of repeating `-m`. The Sessions
+    linker needs `Sources:` on its own line.
+    """
+    if not parts:
+        return None
+    text = "\n\n".join(parts)
+    if "\\n" in text:
+        text = text.replace("\\r\\n", "\n").replace("\\n", "\n")
+    return text
+
+
 def version() -> str:
     try:
         return (PLUGIN_ROOT / "VERSION").read_text(encoding="utf-8").strip()
@@ -483,7 +498,7 @@ def memory_push(args: argparse.Namespace) -> int:
     base = auth.server_url(args.url)
     human = human_author(base) if args.human else None
     caller = push.caller_from(args.session, args.harness, args.agent, human, since=claim_started(args.digest))
-    message = "\n\n".join(args.message) if args.message else None
+    message = join_commit_message(args.message)
     status = 0
     for book in books:
         status = max(status, push.push_book(book, caller, message, log=err))
@@ -585,7 +600,9 @@ def cmd_memory(args: argparse.Namespace) -> int:
                     raise CliError(f"could not read {args.file}: {exc}") from exc
             else:
                 content = sys.stdin.read()
-            return editapi.write(book, args.path, content, "\n\n".join(args.message), args.agent, args.session)
+            return editapi.write(
+                book, args.path, content, join_commit_message(args.message) or "", args.agent, args.session
+            )
     except bk.MemoryFailure as exc:
         err(f"cadri: {exc}")
         return exc.code

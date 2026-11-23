@@ -97,7 +97,7 @@ Team top-level directories are only `architecture/`, `components/`, `features/`,
 
 Publish each learning before you edit the next. A learning may touch several files, including the indexes that link a new or revised file. When nothing was worth keeping, do not push.
 
-The subject, body, and `Sources:` rules are in `cadri-memory/references/maintain.md` under How to write the commit, including Repository briefing. A learning that comes only from the repo omits `Sources:` and names the files in the body.
+The subject, body, and `Sources:` rules are in `cadri-memory/references/maintain.md` under How to write the commit, including Repository briefing. Memories Generated follows `Sources:`, not this join session: cite the past sessions that justified each learning. A learning that comes only from the repo omits `Sources:` and names the files in the body.
 
 ```bash
 cadri memory push --agent cadri-memory-join --book team -m "<the learning>" -m "<what the repo says, why it belongs in the book, and the file paths>"
@@ -110,7 +110,7 @@ cadri memory push --agent cadri-memory-join --book <team|personal> -m "<the lear
 - cursor:<id> (<YYYY-MM-DD>): <what happened there>"
 ```
 
-Do not pass `--human`. On Cursor, publish each file with `cadri memory write <path> --file <workspace-file> --agent cadri-memory-join --scope <team|personal>` and the same `-m` paragraphs. On other harnesses, edit the clone and `cadri memory push` instead of `cadri memory write`. Leave `--session` unset unless one session is clearly the source of this learning.
+Do not pass `--human`. On Cursor, publish each file with `cadri memory write <path> --file <workspace-file> --agent cadri-memory-join --scope <team|personal>` and the same `-m` paragraphs, including the `Sources:` `-m` when sessions justify the learning. On other harnesses, edit the clone and `cadri memory push` instead of `cadri memory write`. Leave `--session` unset so this join turn is not stored as the source.
 
 Each push lands on the shared branch your teammates already have. Exit status 3 means a conflict: follow `cadri-memory-repair`, then `cadri memory push --continue --book <team|personal>`, then the next learning.
 

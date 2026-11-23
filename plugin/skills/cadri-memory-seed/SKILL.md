@@ -81,26 +81,29 @@ Team top-level directories are only `architecture/`, `components/`, `features/`,
 
 When nothing was worth keeping, leave the books untouched and do not push.
 
-The subject, body, and `Sources:` rules are in `cadri-memory/references/maintain.md` under How to write the commit, including Repository briefing. A learning that comes only from the repo omits `Sources:` and names the files in the body.
+The subject, body, and `Sources:` rules are in `cadri-memory/references/maintain.md` under How to write the commit, including Repository briefing.
+
+**Linking.** Memories Generated on the Sessions page follows `Sources:`, not the session that ran seed. If this seed turn (A1) writes a learning from past session B2, `Sources:` must name B2 so B2 shows that commit. Do not omit `Sources:` for session-derived learnings, and do not pass `--session` as this seed turn — that would attribute every commit to A1. A learning that comes only from the repo omits `Sources:` and names the files in the body; those portrait commits correctly stay off Memories Generated.
 
 ```bash
 cadri memory push --agent cadri-memory-seed --book team -m "<the learning>" -m "<what the repo says, why it belongs in the book, and the file paths>"
 ```
 
-When a session justifies the learning, add `Sources:` as below. `Sources:` lists the sessions that justified this learning, not the whole window. A path is not a session id.
+When a session justifies the learning, add `Sources:` as a **separate** `-m` (never as literal `\n` inside the body paragraph). `Sources:` lists the sessions that justified this learning, not the whole window and not this seed session. A path is not a session id.
 
 ```bash
 cadri memory push --agent cadri-memory-seed --book <team|personal> -m "<the learning>" -m "<what happened and why it should persist>" -m "Sources: cursor:<id>, claude_code:<id>
 - cursor:<id> (<YYYY-MM-DD>): <what happened there>"
 ```
 
-Do not pass `--human`. On Cursor, `cadri memory write` is how a file gets into the book without an approval card:
+Do not pass `--human`. On Cursor, `cadri memory write` is how a file gets into the book without an approval card. When sessions justify the learning, the third `-m` is required:
 
 ```bash
-cadri memory write <path> --file <workspace-file> --agent cadri-memory-seed --scope <team|personal> -m "<the learning>" -m "<what happened and why it should persist>"
+cadri memory write <path> --file <workspace-file> --agent cadri-memory-seed --scope <team|personal> -m "<the learning>" -m "<what happened and why it should persist>" -m "Sources: cursor:<id>
+- cursor:<id> (<YYYY-MM-DD>): <what happened there>"
 ```
 
-On other harnesses, edit the clone and `cadri memory push` instead of `cadri memory write`. Leave `--session` unset unless one session is clearly the source of this learning.
+On other harnesses, edit the clone and `cadri memory push` instead of `cadri memory write`. Leave `--session` unset.
 
 Exit status 3 means a conflict: follow `cadri-memory-repair`, then `cadri memory push --continue --book <team|personal>`, then the next learning.
 

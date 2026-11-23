@@ -87,7 +87,8 @@ pub(super) fn is_trailer(line: &str) -> bool {
 }
 
 pub(super) fn display_message(message: &str) -> String {
-    let mut lines: Vec<&str> = message.trim_end().lines().collect();
+    let normalized = normalize_newlines(message);
+    let mut lines: Vec<&str> = normalized.trim_end().lines().collect();
     while lines
         .last()
         .is_some_and(|line| line.is_empty() || is_trailer(line))
@@ -101,12 +102,30 @@ pub(super) fn display_message(message: &str) -> String {
 /// id on a `Sources:` line that older memory skills put in the message body.
 const HARNESSES: &[&str] = &["claude_code", "cursor", "codex", "opencode"];
 
+/// Agents sometimes pass one `-m` with the two-character sequence `\` `n` instead of a
+/// real newline (or jam `Sources:` onto the end of a body paragraph). Turn those into
+/// real line breaks so `Sources:` is readable as its own line.
+fn normalize_newlines(message: &str) -> String {
+    message.replace("\\r\\n", "\n").replace("\\n", "\n")
+}
+
+/// The rest of a line that carries `Sources:`, including when it is not at column 0.
+fn sources_rest(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("Sources:") {
+        return Some(rest);
+    }
+    let index = trimmed.find("Sources:")?;
+    Some(&trimmed[index + "Sources:".len()..])
+}
+
 /// Sessions the Sessions page should list this commit under.
 ///
 /// A `Sources:` line names the sessions the learning came from. Those win over the
-/// session that wrote the commit, and every id on the line is included. A repo
-/// briefing from seed or join has no `Sources:` and is not attached to the install
-/// session. The quiet hook's "left uncommitted" placeholder is not a learning.
+/// session that wrote the commit, and every id on the line is included. That is how a
+/// seed or join learning shows under session B2 even though session A1 ran the write.
+/// A repo briefing with no `Sources:` is not attached to the install/seed session.
+/// The quiet hook's "left uncommitted" placeholder is not a learning.
 pub(crate) fn linked_sessions(
     message: &str,
     session_id: Option<&str>,
@@ -132,9 +151,10 @@ pub(crate) fn linked_sessions(
 
 /// Every session id on `Sources:` lines, harness prefix removed, in order, without duplicates.
 pub(crate) fn cited_sessions(message: &str) -> Vec<String> {
+    let normalized = normalize_newlines(message);
     let mut ids = Vec::new();
-    for line in message.lines() {
-        let Some(rest) = line.trim().strip_prefix("Sources:") else {
+    for line in normalized.lines() {
+        let Some(rest) = sources_rest(line) else {
             continue;
         };
         for token in rest.split(|ch: char| ch == ',' || ch.is_whitespace()) {
@@ -154,31 +174,18 @@ pub(crate) fn cited_sessions(message: &str) -> Vec<String> {
 }
 
 pub(super) fn session_from(message: &str) -> Option<String> {
-    let trailer = message
+    let normalized = normalize_newlines(message);
+    let trailer = normalized
         .lines()
         .rev()
         .find_map(|line| line.strip_prefix(SESSION_TRAILER));
     // `Sources: <id>, …` or `Sources: <harness>:<id>, …`; the first source wins.
-    let legacy = || {
-        message.lines().find_map(|line| {
-            let first = line
-                .trim()
-                .strip_prefix("Sources:")?
-                .split(|ch: char| ch == ',' || ch.is_whitespace())
-                .find(|token| !token.is_empty())?;
-            Some(
-                HARNESSES
-                    .iter()
-                    .find_map(|harness| first.strip_prefix(harness)?.strip_prefix(':'))
-                    .unwrap_or(first),
-            )
-        })
-    };
+    let legacy = || cited_sessions(&normalized).into_iter().next();
     trailer
         .map(str::trim)
+        .map(str::to_string)
         .or_else(legacy)
         .filter(|id| valid_session(id))
-        .map(str::to_string)
 }
 
 /// `^[A-Za-z0-9._:-]{1,128}$`, wide enough for every harness's session ids.
@@ -277,6 +284,29 @@ mod tests {
                 &keeper
             ),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn escaped_and_inline_sources_still_link_the_cited_sessions() {
+        let robot = Author::Robot {
+            id: "codex-cadri-memory-seed".into(),
+        };
+        // One -m paragraph where the agent wrote the two-character sequence \n.
+        let escaped = "Folders keep Inbox as the default.\\nSources: cursor:7b47ba78-8cf0-4a66-b2a9-84cab61d73f5\\n- cursor:7b47ba78-8cf0-4a66-b2a9-84cab61d73f5 (2026-11-20): folders landed";
+        assert_eq!(
+            cited_sessions(escaped),
+            vec!["7b47ba78-8cf0-4a66-b2a9-84cab61d73f5".to_string()]
+        );
+        assert_eq!(
+            linked_sessions(escaped, Some("seed-session-a1"), &robot),
+            vec!["7b47ba78-8cf0-4a66-b2a9-84cab61d73f5".to_string()]
+        );
+        let inline =
+            "Measure before optimizing. Sources: codex:01a205b3-f72a-7803-8395-e85afeac3d0b";
+        assert_eq!(
+            linked_sessions(inline, Some("seed-session-a1"), &robot),
+            vec!["01a205b3-f72a-7803-8395-e85afeac3d0b".to_string()]
         );
     }
 }
