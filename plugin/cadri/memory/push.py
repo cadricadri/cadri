@@ -118,6 +118,20 @@ def quiet_for(book: Book, path: str, edit: edits.Edit | None, now: float) -> flo
     return now - max(touched, edit.at if edit else 0.0)
 
 
+def rewritten_since(book: Book, path: str, edit: edits.Edit) -> bool:
+    """True when the file was written after its last hook-recorded edit.
+
+    Shell edits (Codex `exec`, for example) never update the edit record, so a
+    fresh mtime on a file another session recorded earlier is this caller's
+    write, not that session still typing.
+    """
+    try:
+        touched = (book.path / path).stat().st_mtime
+    except OSError:
+        return False
+    return touched > edit.at + 1
+
+
 def select(book: Book, caller: Caller, paths: list[str], now: float | None = None) -> dict[str | None, list[str]]:
     """Group the paths this caller may commit by the session that owns them."""
     now = time.time() if now is None else now
@@ -130,6 +144,12 @@ def select(book: Book, caller: Caller, paths: list[str], now: float | None = Non
         elif edit is None or edit.session == caller.session:
             owner = caller.session
         elif caller.agent == KEEPER and edit.agent == KEEPER and caller.since and edit.at >= caller.since:
+            owner = caller.session
+        elif edit is not None and rewritten_since(book, path, edit) and now - edit.at >= QUIET_SECONDS:
+            # The recorded session finished long ago. The bytes newer than its
+            # record were written without a hook, so they belong to this caller
+            # even when the write just happened. A record younger than
+            # QUIET_SECONDS is a session that may still be editing.
             owner = caller.session
         elif quiet_for(book, path, edit, now) >= QUIET_SECONDS:
             owner = edit.session
@@ -358,10 +378,22 @@ def sweep(book: Book, harness: str | None, log=print) -> int:
             now = time.time()
             latest = edits.latest(book)
             groups: dict[str | None, list[str]] = {}
+            rewritten: list[str] = []
             for path in changed_paths(book):
                 edit = latest.get(path)
-                if quiet_for(book, path, edit, now) >= QUIET_SECONDS:
+                if quiet_for(book, path, edit, now) < QUIET_SECONDS:
+                    continue
+                # A quiet shell rewrite is not the session that last hooked an
+                # older revision. Leave the session trailer off rather than
+                # linking the commit to that finished session.
+                if edit is not None and rewritten_since(book, path, edit):
+                    rewritten.append(path)
+                else:
                     groups.setdefault(edit.session if edit else None, []).append(path)
+            if rewritten:
+                kept = [path for path in rewritten if not problems(book, [path])]
+                if kept:
+                    commit(book, kept, subject_for(kept), robot(harness, "main"), None)
             for owner, paths in groups.items():
                 paths = [path for path in paths if not problems(book, [path])]
                 if paths:

@@ -109,6 +109,36 @@ class PushTests(BooksTestCase):
         self.assertIn("theirs.md", push.changed_paths(self.team))
         self.assertEqual(self.head(self.team), self.head(self.team, "origin/main"))
 
+    def test_a_shell_rewrite_of_a_stale_edit_commits_for_the_caller(self):
+        self.write(self.team, "notes.md", "old\n")
+        edits.record(self.team, "notes.md", "s2", "main", "cursor")
+        record = edits.record_path(self.team)
+        rows = [json.loads(line) for line in record.read_text().splitlines()]
+        rows[-1]["at"] -= 600
+        record.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.write(self.team, "notes.md", "measure before optimizing\n")
+        message = "The page is already light.\n\nSources: codex:s1"
+        logs = Logs()
+        self.assertEqual(push.push_book(self.team, caller(harness="codex"), message, log=logs), 0, logs.text())
+        stored = self.remote_log("team")
+        self.assertIn("The page is already light.", stored)
+        self.assertIn("Sources: codex:s1", stored)
+        self.assertIn("Cadri-Session-Id: s1", stored)
+        self.assertNotIn("Cadri-Session-Id: s2", stored)
+        self.assertNotIn("Left uncommitted", stored)
+
+    def test_a_shell_rewrite_on_a_fresh_other_session_stays_uncommitted(self):
+        self.write(self.team, "busy.md", "theirs\n")
+        edits.record(self.team, "busy.md", "s2", "main", "cursor")
+        edit = edits.latest(self.team)["busy.md"]
+        path = self.write(self.team, "busy.md", "overwrite\n")
+        os.utime(path, (edit.at + 5, edit.at + 5))
+        logs = Logs()
+        self.assertEqual(push.push_book(self.team, caller(), "Mine", log=logs), 0, logs.text())
+        self.assertIn("busy.md", push.changed_paths(self.team))
+        self.assertEqual(push.ahead_count(self.team), 0)
+        self.assertNotIn("pushed", logs.text())
+
     def test_takes_files_another_session_left_quiet_as_their_own_commit(self):
         self.write(self.team, "mine.md", "mine\n")
         self.write(self.team, "stale.md", "stale\n", age=600)
@@ -253,6 +283,20 @@ class PushTests(BooksTestCase):
         self.assertEqual(push.sweep(self.team, "cursor", log=Logs()), 0)
         self.assertEqual(self.remote_file("team", "quiet.md"), "quiet")
         self.assertEqual(push.changed_paths(self.team), ["fresh.md"])
+
+    def test_sweep_does_not_link_a_shell_rewrite_to_the_stale_session(self):
+        self.write(self.team, "notes.md", "old\n", age=900)
+        edits.record(self.team, "notes.md", "s2", "main", "cursor")
+        record = edits.record_path(self.team)
+        rows = [json.loads(line) for line in record.read_text().splitlines()]
+        rows[-1]["at"] -= 900
+        record.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.write(self.team, "notes.md", "rewritten\n", age=600)
+        self.assertEqual(push.sweep(self.team, "codex", log=Logs()), 0)
+        stored = self.remote_log("team")
+        self.assertEqual(self.remote_file("team", "notes.md"), "rewritten")
+        self.assertNotIn("Cadri-Session-Id: s2", stored)
+        self.assertNotIn("Cadri-Session-Id:", stored)
 
     def test_push_waits_for_the_book_lock(self):
         self.write(self.team, "x.md", "x\n")

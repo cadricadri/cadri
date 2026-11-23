@@ -1,8 +1,11 @@
 """Which session last edited which memory file, recorded by the edit hooks.
 
 Push uses this to commit only the caller's files and to attribute each commit to the
-session that made the change. Edits made where no hook sees them (shell commands)
-have no record; push treats them as the caller's once they have been quiet a while.
+session that made the change. A shell edit does not update this record. Push can
+tell that write apart from the recorded one because the file is newer than the
+record: once that recorded session has been idle, the new bytes belong to the caller.
+A record from a session that is still working stays with that session until the
+file has been quiet.
 """
 
 from __future__ import annotations
