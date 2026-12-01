@@ -1,7 +1,13 @@
 """Credentials, refresh, and device sign-in, shared by hooks and `cadri login`.
 
 Credentials live in ~/.config/cadri/credentials.json (mode 0600), keyed by the
-normalized server URL: {"<url>": {"access_token", "refresh_token", "expires_at"}}.
+normalized server URL. Each URL may hold a single legacy token entry, or several
+accounts:
+
+  {"<url>": {"access_token", "refresh_token", "expires_at"}}
+  {"<url>": {"active_account": "<user_id>", "accounts": {"<user_id>": {...}}}}
+
+Known accounts (email, org) also live in accounts.json next to credentials.
 A sign-in a hook started but the user has not approved yet lives in
 pending-login.json next to it, so every hook in every session shows the same code.
 """
@@ -21,6 +27,14 @@ from pathlib import Path
 DEFAULT_URL = "https://app.cadri.io"
 REFRESH_MARGIN_SECONDS = 60
 DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+class AuthFailure(Exception):
+    pass
+
+
+class SignInUnsupported(AuthFailure):
+    """The server has no sign-in, as when it runs without auth; requests go through unsigned."""
 
 
 def normalize_url(url: str) -> str:
@@ -104,6 +118,242 @@ def update_entry(base: str, entry: dict | None) -> None:
     save_credentials(data)
 
 
+def accounts_path() -> Path:
+    return credentials_path().with_name("accounts.json")
+
+
+def load_accounts_index() -> dict:
+    try:
+        data = json.loads(accounts_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_accounts_index(data: dict) -> None:
+    path = accounts_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".accounts-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def remember_account(base: str, identity: dict) -> None:
+    user_id = identity.get("user_id")
+    if not isinstance(user_id, str) or not user_id:
+        return
+    data = load_accounts_index()
+    rows = data.get("accounts") if isinstance(data.get("accounts"), list) else []
+    kept = [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and not (row.get("url") == base and row.get("user_id") == user_id)
+    ]
+    kept.append(
+        {
+            "url": base,
+            "user_id": user_id,
+            "email": identity.get("email"),
+            "org_id": identity.get("org_id"),
+        }
+    )
+    data["accounts"] = kept
+    data["default"] = {"url": base, "user_id": user_id}
+    save_accounts_index(data)
+
+
+def list_accounts(base: str | None = None) -> list[dict]:
+    """Known accounts for `base` (or every URL), newest remembered last."""
+    wanted = normalize_url(base) if base else None
+    data = load_credentials()
+    found: list[dict] = []
+    for url, entry in data.items():
+        if wanted and url != wanted:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        accounts = entry.get("accounts")
+        if isinstance(accounts, dict) and accounts:
+            active = entry.get("active_account")
+            for user_id, tokens in accounts.items():
+                if not isinstance(tokens, dict):
+                    continue
+                found.append(
+                    {
+                        "url": url,
+                        "user_id": user_id,
+                        "email": tokens.get("email"),
+                        "org_id": tokens.get("org_id"),
+                        "active": user_id == active,
+                    }
+                )
+            continue
+        if entry.get("access_token"):
+            found.append(
+                {
+                    "url": url,
+                    "user_id": None,
+                    "email": None,
+                    "org_id": None,
+                    "active": True,
+                }
+            )
+    return found
+
+
+def use_account(base: str, selector: str) -> dict:
+    """Make `selector` (user id or email) the active account for `base`."""
+    data = load_credentials()
+    entry = data.get(base)
+    if not isinstance(entry, dict) or not isinstance(entry.get("accounts"), dict):
+        raise AuthFailure(f"no multi-account credentials for {base}; run cadri login")
+    accounts = entry["accounts"]
+    match = None
+    needle = selector.strip().lower()
+    for user_id, tokens in accounts.items():
+        if not isinstance(tokens, dict):
+            continue
+        email = str(tokens.get("email") or "").lower()
+        if user_id == selector or user_id.lower() == needle or email == needle:
+            match = user_id
+            break
+    if match is None:
+        raise AuthFailure(f"no saved account matching {selector!r} for {base}")
+    entry = {**entry, "active_account": match}
+    data[base] = entry
+    save_credentials(data)
+    tokens = accounts[match]
+    remember_account(
+        base,
+        {
+            "user_id": match,
+            "email": tokens.get("email"),
+            "org_id": tokens.get("org_id"),
+        },
+    )
+    return {"url": base, "user_id": match, "email": tokens.get("email"), "org_id": tokens.get("org_id")}
+
+
+def host_entry(base: str) -> dict | None:
+    entry = load_credentials().get(base)
+    return entry if isinstance(entry, dict) else None
+
+
+def resolve_account_id(base: str, account: str | None = None) -> str | None:
+    if account:
+        return account
+    env = os.environ.get("CADRI_ACCOUNT", "").strip()
+    if env:
+        return env
+    entry = host_entry(base)
+    if not isinstance(entry, dict):
+        return None
+    active = entry.get("active_account")
+    return active if isinstance(active, str) and active else None
+
+
+def token_slot(base: str, account: str | None = None) -> dict | None:
+    """The credential dict used for Authorization for this URL (+ optional account)."""
+    entry = host_entry(base)
+    if entry is None:
+        return None
+    accounts = entry.get("accounts")
+    if isinstance(accounts, dict) and accounts:
+        wanted = resolve_account_id(base, account)
+        if wanted and isinstance(accounts.get(wanted), dict):
+            return accounts[wanted]
+        active = entry.get("active_account")
+        if isinstance(active, str) and isinstance(accounts.get(active), dict):
+            return accounts[active]
+        for tokens in accounts.values():
+            if isinstance(tokens, dict) and tokens.get("access_token"):
+                return tokens
+        return None
+    if entry.get("access_token"):
+        return entry
+    return None
+
+
+def write_token_slot(base: str, tokens: dict, account: str | None = None) -> None:
+    """Update tokens for the active (or named) account, preserving multi-account shape."""
+    data = load_credentials()
+    entry = data.get(base)
+    if isinstance(entry, dict) and isinstance(entry.get("accounts"), dict):
+        accounts = dict(entry["accounts"])
+        wanted = resolve_account_id(base, account) or entry.get("active_account")
+        if not isinstance(wanted, str) or wanted not in accounts:
+            if len(accounts) == 1:
+                wanted = next(iter(accounts))
+            else:
+                data[base] = tokens
+                save_credentials(data)
+                return
+        previous = accounts.get(wanted) if isinstance(accounts.get(wanted), dict) else {}
+        accounts[wanted] = {**previous, **tokens}
+        data[base] = {**entry, "accounts": accounts, "active_account": wanted}
+        save_credentials(data)
+        return
+    data[base] = tokens
+    save_credentials(data)
+
+
+def save_login(base: str, tokens: dict, identity: dict | None = None) -> None:
+    """Persist a fresh sign-in. With identity, store under that account and activate it."""
+    user_id = identity.get("user_id") if isinstance(identity, dict) else None
+    if not isinstance(user_id, str) or not user_id:
+        update_entry(base, tokens)
+        return
+    data = load_credentials()
+    entry = data.get(base)
+    accounts: dict = {}
+    if isinstance(entry, dict) and isinstance(entry.get("accounts"), dict):
+        accounts = dict(entry["accounts"])
+    elif isinstance(entry, dict) and entry.get("access_token"):
+        # Legacy single-slot credentials lose their unnamed home when a named account lands.
+        pass
+    accounts[user_id] = {
+        **tokens,
+        "user_id": user_id,
+        "email": identity.get("email") if identity else None,
+        "org_id": identity.get("org_id") if identity else None,
+    }
+    data[base] = {"active_account": user_id, "accounts": accounts}
+    save_credentials(data)
+    remember_account(base, identity or {"user_id": user_id})
+
+
+def fetch_identity(base: str, tokens: dict, timeout: float = 10) -> dict | None:
+    access = tokens.get("access_token")
+    if not isinstance(access, str) or not access:
+        return None
+    request = urllib.request.Request(
+        f"{base}/api/me",
+        headers={"Accept": "application/json", "Authorization": f"Bearer {access}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = parse_json(response.read())
+    except (OSError, urllib.error.HTTPError, ValueError):
+        return None
+    user_id, org_id = body.get("user_id"), body.get("org_id")
+    if not isinstance(user_id, str) or not isinstance(org_id, str):
+        return None
+    return {"user_id": user_id, "org_id": org_id, "email": body.get("email")}
+
+
 def post_json(url: str, body: dict, timeout: float) -> tuple[int, dict]:
     """POST JSON and return (status, parsed body); HTTP errors are returned, not raised."""
     request = urllib.request.Request(
@@ -136,7 +386,7 @@ def token_entry(body: dict, previous: dict | None = None) -> dict | None:
     return {"access_token": access, "refresh_token": refresh, "expires_at": expires_at}
 
 
-def refresh_entry(base: str, entry: dict, timeout: float) -> dict | None:
+def refresh_entry(base: str, entry: dict, timeout: float, account: str | None = None) -> dict | None:
     refresh = entry.get("refresh_token")
     if not isinstance(refresh, str) or not refresh:
         print("cadri: no refresh token; run cadri login", file=sys.stderr)
@@ -151,14 +401,14 @@ def refresh_entry(base: str, entry: dict, timeout: float) -> dict | None:
         print(f"cadri: credential refresh failed ({status}); run cadri login", file=sys.stderr)
         return None
     try:
-        update_entry(base, refreshed)
+        write_token_slot(base, refreshed, account=account)
     except OSError as exc:
         print(f"cadri: could not save refreshed credentials: {exc}", file=sys.stderr)
     return refreshed
 
 
-def stored_access_token(base: str, timeout: float) -> str | None:
-    entry = load_credentials().get(base)
+def stored_access_token(base: str, timeout: float, account: str | None = None) -> str | None:
+    entry = token_slot(base, account=account)
     if not isinstance(entry, dict):
         return None
     token = entry.get("access_token")
@@ -166,23 +416,15 @@ def stored_access_token(base: str, timeout: float) -> str | None:
         return None
     expires_at = entry.get("expires_at")
     if isinstance(expires_at, (int, float)) and expires_at - time.time() <= REFRESH_MARGIN_SECONDS:
-        refreshed = refresh_entry(base, entry, timeout)
+        refreshed = refresh_entry(base, entry, timeout, account=account)
         if refreshed is not None:
             return refreshed["access_token"]
     return token
 
 
-def auth_headers(base: str, refresh_timeout: float = 5) -> dict[str, str]:
-    token = os.environ.get("CADRI_API_TOKEN") or stored_access_token(base, refresh_timeout)
+def auth_headers(base: str, refresh_timeout: float = 5, account: str | None = None) -> dict[str, str]:
+    token = os.environ.get("CADRI_API_TOKEN") or stored_access_token(base, refresh_timeout, account=account)
     return {"Authorization": f"Bearer {token}"} if token else {}
-
-
-class AuthFailure(Exception):
-    pass
-
-
-class SignInUnsupported(AuthFailure):
-    """The server has no sign-in, as when it runs without auth; requests go through unsigned."""
 
 
 OK = "ok"
@@ -191,11 +433,11 @@ EXPIRED = "expired"
 OFFLINE = "offline"
 
 
-def check(base: str, timeout: float) -> str:
+def check(base: str, timeout: float, account: str | None = None) -> str:
     """OK, MISSING (never signed in), EXPIRED (refresh refused), or OFFLINE (could not ask)."""
     if os.environ.get("CADRI_API_TOKEN"):
         return OK
-    entry = load_credentials().get(base)
+    entry = token_slot(base, account=account)
     if not isinstance(entry, dict) or not entry.get("access_token"):
         return MISSING
     expires_at = entry.get("expires_at")
@@ -211,7 +453,7 @@ def check(base: str, timeout: float) -> str:
     refreshed = token_entry(body, entry) if status == 200 else None
     if refreshed is None:
         return OFFLINE if status >= 500 else EXPIRED
-    update_entry(base, refreshed)
+    write_token_slot(base, refreshed, account=account)
     return OK
 
 
@@ -330,7 +572,8 @@ def finish_background_login(base: str, entry: dict) -> bool:
                 print(f"cadri: background sign-in ended: {exc}", file=sys.stderr)
                 save_pending(base, None)
                 return False
-            update_entry(base, credentials)
+            identity = fetch_identity(base, credentials)
+            save_login(base, credentials, identity)
             save_pending(base, None)
             return True
     except LockTimeout:

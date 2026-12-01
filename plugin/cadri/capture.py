@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import auth, canvases
+from . import auth, canvases, projects
 from .discover import cursor, opencode
 from .upload import post_session
 
@@ -100,13 +100,28 @@ def build_payload(harness: str, event: dict) -> dict | None:
         payload["model"] = model
     if harness == "claude_code":
         payload["session_id"] = thread_id
+    cwd = text(event, "cwd", "working_directory", "workspace_roots")
+    payload.update(projects.context_for_cwd(cwd))
     return payload
 
 
 def upload(payload: dict) -> None:
     base = auth.server_url()
+    # Unbound live sessions stay local until the user links a project.
+    if "cwd" in payload and "project_id" not in payload:
+        print(
+            "cadri: session not uploaded — this repo is not linked to a Cadri project. "
+            "Follow cadri-project-link or run `cadri project link --create` "
+            "(or `cadri project skip` to silence reminders).",
+            file=sys.stderr,
+        )
+        return
+    account = None
+    binding = projects.resolve_from_cwd(payload.get("cwd") or payload.get("git_root"), url=base)
+    if binding and isinstance(binding.get("user_id"), str):
+        account = binding["user_id"]
     try:
-        status, body = post_session(base, payload, UPLOAD_TIMEOUT_SECONDS)
+        status, body = post_session(base, payload, UPLOAD_TIMEOUT_SECONDS, account=account)
     except (OSError, ValueError) as exc:
         print(f"cadri: could not reach {base}: {exc}", file=sys.stderr)
         return

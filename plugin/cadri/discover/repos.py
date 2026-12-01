@@ -82,6 +82,13 @@ def git_toplevel(path: Path) -> Path | None:
     return Path(text).resolve() if text else None
 
 
+def directory_for_session(ref: SessionRef, *, decode_root: Path | None = None) -> Path | None:
+    """Working directory for one session, when the harness recorded one."""
+    root = decode_root or Path("/")
+    opencode = _opencode_directories([ref]) if ref.harness == "opencode" else {}
+    return _session_directory(ref, decode_root=root, opencode=opencode)
+
+
 def roots_for_sessions(refs: list[SessionRef], *, decode_root: Path | None = None) -> list[RepoCount]:
     """Git roots in `refs`, most sessions first. Sessions outside a git repo are absent."""
     root = decode_root or Path("/")

@@ -55,14 +55,23 @@ class CommitMessageTests(unittest.TestCase):
 class BookTests(BooksTestCase):
     def test_paths_for_team_and_personal_books(self):
         root = Path(os.environ["CADRI_HOME"]) / "memory" / "127.0.0.1-8080" / "org1"
-        self.assertEqual(self.team.path, root / "team")
+        self.assertEqual(self.team.path, root / "proj_1" / "team")
         self.assertEqual(self.personal.path, root / "user-u1")
-        self.assertEqual(self.team.lock_path, root / "team.lock")
-        self.assertEqual(repair.worktree(self.team), root / "team.repair")
-        self.assertIn("app.cadri.io", bk.Book("https://app.cadri.io", "o", "u", "team").path.parts)
+        self.assertEqual(self.team.lock_path, root / "proj_1" / "team.lock")
+        self.assertEqual(repair.worktree(self.team), root / "proj_1" / "team.repair")
+        self.assertIn(
+            "proj_x",
+            bk.Book("https://app.cadri.io", "o", "u", "team", project_id="proj_x").path.parts,
+        )
+        with self.assertRaisesRegex(bk.MemoryFailure, "requires a project"):
+            bk.Book("https://app.cadri.io", "o", "u", "team")
 
-    def test_local_books_come_from_the_cached_identity(self):
-        self.assertEqual([book.path for book in bk.local_books()], [self.team.path, self.personal.path])
+    def test_local_books_without_project_are_personal_only(self):
+        self.assertEqual([book.path for book in bk.local_books()], [self.personal.path])
+        self.assertEqual(
+            [book.path for book in bk.local_books(project_id="proj_1")],
+            [self.team.path, self.personal.path],
+        )
         bk.identity_path(BASE).unlink()
         self.assertEqual(bk.local_books(), [])
 

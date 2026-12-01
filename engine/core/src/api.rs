@@ -11,7 +11,7 @@ use axum::extract::{DefaultBodyLimit, Path as UrlPath, Query, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,7 @@ use crate::memory::{
     self, linked_sessions, BlameEntry, Change, CommitDetail, EditRequest, GitHttp, MemoryCommit,
     MemoryService, MemoryStore,
 };
+use crate::projects::{can_write, CreateProject, Project, ProjectError, UpdateProject};
 use crate::transcript;
 use crate::ApiError;
 use crate::Database;
@@ -66,6 +67,19 @@ fn assemble_db(
     let state = AppState { db, auth, memories };
     let protected = Router::new()
         .route("/api/me", get(me))
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route(
+            "/api/projects/{project_id}",
+            get(get_project).patch(update_project),
+        )
+        .route(
+            "/api/projects/{project_id}/members",
+            post(add_project_member),
+        )
+        .route(
+            "/api/projects/{project_id}/members/{user_id}",
+            delete(remove_project_member),
+        )
         .route("/api/sessions", get(list_sessions).post(post_session))
         .route("/api/sessions/{session_id}", get(get_session))
         // Plugins released before the sessions rename still call these paths.
@@ -275,6 +289,148 @@ async fn me(Extension(identity): Extension<Identity>) -> Json<Identity> {
     Json(identity)
 }
 
+fn project_error(err: ProjectError) -> ApiError {
+    let status = match err {
+        ProjectError::NotFound => StatusCode::NOT_FOUND,
+        ProjectError::Forbidden => StatusCode::FORBIDDEN,
+        ProjectError::Limit | ProjectError::RemoteTaken => StatusCode::CONFLICT,
+        ProjectError::BadVisibility | ProjectError::BadName => StatusCode::BAD_REQUEST,
+    };
+    ApiError::new(status, err.code())
+}
+
+async fn require_project_write(
+    state: &AppState,
+    identity: &Identity,
+    project_id: &str,
+) -> Result<Project, ApiError> {
+    let project = state
+        .db
+        .get_project(&identity.org_id, project_id)
+        .await
+        .map_err(project_error)?
+        .ok_or_else(|| project_error(ProjectError::NotFound))?;
+    let member = state
+        .db
+        .project_member_role(&identity.org_id, project_id, &identity.user_id)
+        .await
+        .map_err(project_error)?
+        .is_some();
+    if !can_write(&project, &identity.user_id, member) {
+        return Err(project_error(ProjectError::Forbidden));
+    }
+    Ok(project)
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    body: Result<Json<CreateProject>, JsonRejection>,
+) -> Result<(StatusCode, Json<Project>), ApiError> {
+    let Json(body) = body?;
+    let project = state
+        .db
+        .create_project(&identity.org_id, &identity.user_id, &body)
+        .await
+        .map_err(project_error)?;
+    Ok((StatusCode::CREATED, Json(project)))
+}
+
+async fn list_projects(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+) -> Result<Json<Vec<Project>>, ApiError> {
+    let projects = state
+        .db
+        .list_projects(&identity.org_id, &identity.user_id)
+        .await
+        .map_err(project_error)?;
+    Ok(Json(projects))
+}
+
+async fn get_project(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    UrlPath(project_id): UrlPath<String>,
+) -> Result<Json<Project>, ApiError> {
+    let project = state
+        .db
+        .get_project(&identity.org_id, &project_id)
+        .await
+        .map_err(project_error)?
+        .ok_or_else(|| project_error(ProjectError::NotFound))?;
+    let member = state
+        .db
+        .project_member_role(&identity.org_id, &project_id, &identity.user_id)
+        .await
+        .map_err(project_error)?
+        .is_some();
+    if !can_write(&project, &identity.user_id, member) {
+        return Err(project_error(ProjectError::Forbidden));
+    }
+    Ok(Json(project))
+}
+
+async fn update_project(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    UrlPath(project_id): UrlPath<String>,
+    body: Result<Json<UpdateProject>, JsonRejection>,
+) -> Result<Json<Project>, ApiError> {
+    let Json(body) = body?;
+    let project = state
+        .db
+        .update_project(&identity.org_id, &project_id, &identity.user_id, &body)
+        .await
+        .map_err(project_error)?;
+    Ok(Json(project))
+}
+
+#[derive(Debug, Deserialize)]
+struct MemberBody {
+    user_id: String,
+    #[serde(default = "default_member_role")]
+    role: String,
+}
+
+fn default_member_role() -> String {
+    "member".into()
+}
+
+async fn add_project_member(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    UrlPath(project_id): UrlPath<String>,
+    body: Result<Json<MemberBody>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let Json(body) = body?;
+    state
+        .db
+        .add_project_member(
+            &identity.org_id,
+            &project_id,
+            &identity.user_id,
+            &body.user_id,
+            &body.role,
+        )
+        .await
+        .map_err(project_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_project_member(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    UrlPath((project_id, user_id)): UrlPath<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .db
+        .remove_project_member(&identity.org_id, &project_id, &identity.user_id, &user_id)
+        .await
+        .map_err(project_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn post_session(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
@@ -293,6 +449,13 @@ async fn post_session(
             "session body is required",
         ));
     }
+    if let Some(project_id) = incoming
+        .project_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        require_project_write(&state, &identity, project_id).await?;
+    }
     let stored = state
         .db
         .upsert(&identity.org_id, &identity.user_id, &incoming)
@@ -304,24 +467,34 @@ async fn post_session(
 #[derive(Debug, Deserialize)]
 struct MemoryQuery {
     scope: Option<String>,
+    /// Required for team scope (project-scoped team books).
+    project: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct TreeQuery {
     scope: Option<String>,
+    project: Option<String>,
     open: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct CommitQuery {
     scope: Option<String>,
+    project: Option<String>,
     view: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct BlameQuery {
     scope: Option<String>,
+    project: Option<String>,
     path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionListQuery {
+    project_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -372,9 +545,36 @@ fn git_book(book: &str, identity: &Identity) -> Result<(&'static str, String), A
     }
 }
 
-fn memory_repo(org_id: &str, scope: &str, user_id: &str) -> Result<String, ApiError> {
-    memory::memory_repo_id(org_id, scope, user_id)
-        .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "invalid memory repo"))
+fn memory_repo(
+    org_id: &str,
+    scope: &str,
+    user_id: &str,
+    project_id: Option<&str>,
+) -> Result<String, ApiError> {
+    memory::memory_repo_id(org_id, scope, user_id, project_id).ok_or_else(|| {
+        if scope == "team" && project_id.filter(|value| !value.is_empty()).is_none() {
+            ApiError::new(StatusCode::BAD_REQUEST, "project_required")
+        } else {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "invalid memory repo")
+        }
+    })
+}
+
+async fn resolve_memory_repo(
+    state: &AppState,
+    identity: &Identity,
+    scope: &str,
+    user_id: &str,
+    project_id: Option<&str>,
+) -> Result<String, ApiError> {
+    if scope == "team" {
+        let Some(project_id) = project_id.filter(|value| !value.is_empty()) else {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "project_required"));
+        };
+        require_project_write(state, identity, project_id).await?;
+        return memory_repo(&identity.org_id, "team", "", Some(project_id));
+    }
+    memory_repo(&identity.org_id, scope, user_id, None)
 }
 
 async fn blocking<T: Send + 'static>(
@@ -392,7 +592,8 @@ async fn get_memories(
 ) -> Result<Json<MemoryStore>, ApiError> {
     let Query(query) = query?;
     let (scope, user_id) = memory_book(&identity, query.scope.as_deref())?;
-    let repo_id = memory_repo(&identity.org_id, scope, &user_id)?;
+    let repo_id =
+        resolve_memory_repo(&state, &identity, scope, &user_id, query.project.as_deref()).await?;
     let service = state.memories.clone();
     let store = blocking(move || service.read_store(&repo_id)).await?;
     Ok(Json(store))
@@ -439,7 +640,8 @@ async fn get_memory_tree(
 ) -> Result<Response, ApiError> {
     let Query(query) = query?;
     let (scope, user_id) = memory_book(&identity, query.scope.as_deref())?;
-    let repo_id = memory_repo(&identity.org_id, scope, &user_id)?;
+    let repo_id =
+        resolve_memory_repo(&state, &identity, scope, &user_id, query.project.as_deref()).await?;
     let service = state.memories.clone();
     let open = query.open;
     let tree = blocking(move || service.read_tree(&repo_id, open.as_deref())).await?;
@@ -459,7 +661,8 @@ async fn get_memory_blob(
 ) -> Result<Response, ApiError> {
     let Query(query) = query?;
     let (scope, user_id) = memory_book(&identity, query.scope.as_deref())?;
-    let repo_id = memory_repo(&identity.org_id, scope, &user_id)?;
+    let repo_id =
+        resolve_memory_repo(&state, &identity, scope, &user_id, query.project.as_deref()).await?;
     let service = state.memories.clone();
     let etag = format!("\"{sha}\"");
     let text = blocking(move || service.read_blob(&repo_id, &sha)).await?;
@@ -487,7 +690,8 @@ async fn get_memory_tip(
 ) -> Result<Response, ApiError> {
     let Query(query) = query?;
     let (scope, user_id) = memory_book(&identity, query.scope.as_deref())?;
-    let repo_id = memory_repo(&identity.org_id, scope, &user_id)?;
+    let repo_id =
+        resolve_memory_repo(&state, &identity, scope, &user_id, query.project.as_deref()).await?;
     let service = state.memories.clone();
     let (tip, seq) = blocking(move || service.read_tip(&repo_id)).await?;
     Ok(validated_json(
@@ -505,7 +709,8 @@ async fn get_memory_log(
 ) -> Result<Json<MemoryLogBody>, ApiError> {
     let Query(query) = query?;
     let (scope, user_id) = memory_book(&identity, query.scope.as_deref())?;
-    let repo_id = memory_repo(&identity.org_id, scope, &user_id)?;
+    let repo_id =
+        resolve_memory_repo(&state, &identity, scope, &user_id, query.project.as_deref()).await?;
     let service = state.memories.clone();
     let commits = blocking(move || service.read_log(&repo_id)).await?;
     Ok(Json(MemoryLogBody { commits }))
@@ -518,7 +723,8 @@ async fn get_memory_blame(
 ) -> Result<Json<MemoryBlameBody>, ApiError> {
     let Query(query) = query?;
     let (scope, user_id) = memory_book(&identity, query.scope.as_deref())?;
-    let repo_id = memory_repo(&identity.org_id, scope, &user_id)?;
+    let repo_id =
+        resolve_memory_repo(&state, &identity, scope, &user_id, query.project.as_deref()).await?;
     let service = state.memories.clone();
     let path = query.path;
     let blame_path = path.clone();
@@ -535,7 +741,8 @@ async fn post_memories(
     let Query(query) = query?;
     let Json(request) = body?;
     let (scope, user_id) = memory_book(&identity, query.scope.as_deref())?;
-    let repo_id = memory_repo(&identity.org_id, scope, &user_id)?;
+    let repo_id =
+        resolve_memory_repo(&state, &identity, scope, &user_id, query.project.as_deref()).await?;
     let service = state.memories.clone();
     let edit = EditRequest {
         user_id: identity.user_id.clone(),
@@ -564,12 +771,24 @@ async fn git_http(
 ) -> Result<Response, ApiError> {
     let (scope, user_id) = git_book(&book, &identity)?;
     let is_post = request.method() == Method::POST;
-    let service_name = request.uri().query().and_then(query_param_service);
+    let query = request.uri().query().unwrap_or("");
+    let service_name = query_param(query, "service");
+    // Prefer the header: git cannot append /info/refs onto remotes that already
+    // carry ?project=. Query still works for non-git clients.
+    let project = request
+        .headers()
+        .get("x-cadri-project")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| query_param(query, "project"));
     let gzip = request_is_gzip(request.headers())?;
     let body = axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES)
         .await
         .map_err(|_| ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "memory push is too large"))?;
-    let repo_id = memory_repo(&identity.org_id, scope, &user_id)?;
+    let repo_id =
+        resolve_memory_repo(&state, &identity, scope, &user_id, project.as_deref()).await?;
     let actor = identity.user_id.clone();
     let service = state.memories.clone();
     let reply = blocking(move || {
@@ -623,10 +842,16 @@ fn gunzip_capped(body: &[u8]) -> Result<Vec<u8>, ApiError> {
     Ok(out)
 }
 
-fn query_param_service(query: &str) -> Option<String> {
-    query
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("service=").map(|value| value.to_string()))
+fn query_param(query: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    query.split('&').find_map(|pair| {
+        pair.strip_prefix(&prefix).and_then(|value| {
+            // `git` appends a trailing slash to remotes that already carry a query
+            // string (`…?project=proj_x` → `…?project=proj_x/`), so trim it.
+            let value = value.trim_end_matches('/').to_string();
+            (!value.is_empty()).then_some(value)
+        })
+    })
 }
 
 fn git_response(content_type: &'static str, body: Vec<u8>) -> Response {
@@ -674,20 +899,31 @@ struct CommitDetailBody {
     detail: CommitDetail,
 }
 
-/// Every commit in the team book and the caller's own book that names a session,
-/// grouped by that session id. A book that fails to load is skipped, not fatal.
+/// Commits from the personal book and each project team book the caller can see
+/// that name a session.
 async fn commits_by_session(
     state: &AppState,
     identity: &Identity,
 ) -> HashMap<String, Vec<LinkedCommit>> {
     let mut by_session: HashMap<String, Vec<LinkedCommit>> = HashMap::new();
-    for scope in ["team", "personal"] {
-        let Ok((book, user_id)) = memory_book(identity, Some(scope)) else {
-            continue;
-        };
-        let Ok(repo_id) = memory_repo(&identity.org_id, book, &user_id) else {
-            continue;
-        };
+    let mut books: Vec<(&'static str, String)> = Vec::new();
+    if let Ok(projects) = state
+        .db
+        .list_projects(&identity.org_id, &identity.user_id)
+        .await
+    {
+        for project in projects {
+            if let Ok(repo_id) =
+                memory_repo(&identity.org_id, "team", "", Some(&project.project_id))
+            {
+                books.push(("team", repo_id));
+            }
+        }
+    }
+    if let Ok(repo_id) = memory_repo(&identity.org_id, "personal", &identity.user_id, None) {
+        books.push(("personal", repo_id));
+    }
+    for (book, repo_id) in books {
         let service = state.memories.clone();
         let commits = match blocking(move || service.read_log(&repo_id)).await {
             Ok(commits) => commits,
@@ -715,14 +951,37 @@ async fn commits_by_session(
 async fn list_sessions(
     State(state): State<AppState>,
     Extension(identity): Extension<Identity>,
+    query: Result<Query<SessionListQuery>, QueryRejection>,
 ) -> Result<Json<Vec<SessionRow>>, ApiError> {
+    let Query(query) = query?;
     let sessions = state
         .db
         .list(&identity.org_id)
         .await
         .map_err(database_error)?;
+    let mut visible = Vec::new();
+    for session in sessions {
+        if let Some(filter) = query.project_id.as_deref() {
+            if session.project_id.as_deref() != Some(filter) {
+                continue;
+            }
+        }
+        let ok = state
+            .db
+            .session_visible(
+                &identity.org_id,
+                &identity.user_id,
+                session.project_id.as_deref(),
+                session.user_id.as_deref(),
+            )
+            .await
+            .map_err(project_error)?;
+        if ok {
+            visible.push(session);
+        }
+    }
     let mut by_session = commits_by_session(&state, &identity).await;
-    let rows = sessions
+    let rows = visible
         .into_iter()
         .map(|session| SessionRow {
             memory_commits: by_session.remove(&session.session_id).unwrap_or_default(),
@@ -743,6 +1002,19 @@ async fn get_session(
         .await
         .map_err(database_error)?;
     let stored = found.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "session not found"))?;
+    let ok = state
+        .db
+        .session_visible(
+            &identity.org_id,
+            &identity.user_id,
+            stored.session.project_id.as_deref(),
+            stored.session.user_id.as_deref(),
+        )
+        .await
+        .map_err(project_error)?;
+    if !ok {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "session not found"));
+    }
     let memory_commits = commits_by_session(&state, &identity)
         .await
         .remove(&session_id)
@@ -765,7 +1037,8 @@ async fn get_memory_commit(
 ) -> Result<Json<CommitDetailBody>, ApiError> {
     let Query(query) = query?;
     let (book, user_id) = memory_book(&identity, query.scope.as_deref())?;
-    let repo_id = memory_repo(&identity.org_id, book, &user_id)?;
+    let repo_id =
+        resolve_memory_repo(&state, &identity, book, &user_id, query.project.as_deref()).await?;
     let service = state.memories.clone();
     let detail = blocking(move || service.read_commit(&repo_id, &id)).await?;
     Ok(Json(CommitDetailBody { book, detail }))

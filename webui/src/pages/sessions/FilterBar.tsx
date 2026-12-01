@@ -40,6 +40,7 @@ export function SessionFilters({
   harnesses,
   models,
   users,
+  projects,
   userLabel,
   onChange,
 }: {
@@ -47,12 +48,20 @@ export function SessionFilters({
   harnesses: string[];
   models: string[];
   users: string[];
+  projects: Option[];
   userLabel: (userId: string) => string;
   onChange: (changes: Partial<Filters>) => void;
 }) {
   return (
     <div className="session-filters">
       <div className="filter-grid">
+        <Select
+          label="Project"
+          value={filters.project}
+          allLabel="All projects"
+          options={projects}
+          onChange={(project) => onChange({ project })}
+        />
         <Select
           label="Harness"
           value={filters.harness}

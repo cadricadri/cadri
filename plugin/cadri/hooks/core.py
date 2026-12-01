@@ -21,7 +21,7 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .. import auth, canvases, capture, plans, state, update
+from .. import auth, canvases, capture, plans, projects, state, update
 from ..memory import books as bk
 from ..memory import context, digests, edits, push, recall, repair, sync
 from . import events as ev
@@ -80,15 +80,16 @@ def check_auth(base: str, deadline: float, result: Result, notices: list[str]) -
     return status
 
 
-def find_books(base: str, signed_in: bool, deadline: float) -> list[bk.Book]:
-    found = bk.local_books(base)
+def find_books(base: str, signed_in: bool, deadline: float, cwd: str | Path | None = None) -> list[bk.Book]:
+    found = bk.local_books(base, cwd=cwd)
     if found or not signed_in:
         return found
     remaining = deadline - time.monotonic()
     if remaining < 0.2:
         return []
     try:
-        return bk.books_for(base, bk.identity(base, timeout=remaining))
+        project_id = bk.resolve_project_id(base, cwd=cwd)
+        return bk.books_for(base, bk.identity(base, timeout=remaining), project_id=project_id)
     except bk.MemoryFailure:
         return []
 
@@ -144,12 +145,18 @@ def session_start(inp: HookInput, adapter: Adapter) -> Result:
     notices: list[str] = []
     status = check_auth(base, deadline, result, notices)
     signed_in = status == auth.OK
-    books = find_books(base, signed_in, deadline)
+    unbound = projects.unbound_guidance(inp.cwd)
+    if unbound:
+        notices.append(unbound)
+    books = find_books(base, signed_in, deadline, cwd=inp.cwd)
     if inp.session_id:
         result.output.env = {"CADRI_SESSION_ID": inp.session_id, "CADRI_HARNESS": inp.harness}
     if not books:
         if signed_in:
-            result.output.context = "Cadri memory is not set up on this machine yet. If the user asks about it, suggest `cadri memory clone`."
+            hint = unbound or "Cadri memory is not set up on this machine yet. If the user asks about it, suggest `cadri memory clone`."
+            result.output.context = hint
+        elif unbound:
+            result.output.context = unbound
         attach_update_notice(result)
         return result
     statuses: dict[str, sync.Status] = {}

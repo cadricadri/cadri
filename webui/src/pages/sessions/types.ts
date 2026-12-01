@@ -28,6 +28,10 @@ export type SessionRow = {
   tool_counts: Record<string, number>;
   has_writes: boolean;
   memory_commits: LinkedCommit[];
+  project_id?: string | null;
+  cwd?: string | null;
+  git_remote?: string | null;
+  git_root?: string | null;
 };
 
 export type ChatMessage = {

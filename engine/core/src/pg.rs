@@ -12,7 +12,7 @@ use sqlx::{Connection, PgPool, Row};
 use crate::db::{self, IncomingSession, SessionFields, SessionRecord, SessionView, StoredSession};
 use crate::schema::{self, Dialect};
 
-pub(crate) const LATEST: i64 = 2;
+pub(crate) const LATEST: i64 = 3;
 
 const LOCK_KEY: i64 = 4_102_186;
 
@@ -127,6 +127,26 @@ fn migration_sql(version: i64) -> Vec<String> {
         .into_iter()
         .flat_map(|table| schema::create_statements(table, Dialect::Postgres, false))
         .collect(),
+        3 => {
+            let mut statements = vec![
+                "ALTER TABLE sessions ADD COLUMN project_id TEXT".into(),
+                "ALTER TABLE sessions ADD COLUMN cwd TEXT".into(),
+                "ALTER TABLE sessions ADD COLUMN git_remote TEXT".into(),
+                "ALTER TABLE sessions ADD COLUMN git_root TEXT".into(),
+                "CREATE INDEX sessions_org_project ON sessions (org_id, project_id)".into(),
+            ];
+            statements.extend(schema::create_statements(
+                &schema::PROJECTS,
+                Dialect::Postgres,
+                false,
+            ));
+            statements.extend(schema::create_statements(
+                &schema::PROJECT_MEMBERS,
+                Dialect::Postgres,
+                false,
+            ));
+            statements
+        }
         _ => Vec::new(),
     }
 }
@@ -186,6 +206,10 @@ pub(crate) async fn upsert(
             .bind(write.tool_calls)
             .bind(&write.tool_counts)
             .bind(write.has_writes)
+            .bind(&incoming.project_id)
+            .bind(&incoming.cwd)
+            .bind(&incoming.git_remote)
+            .bind(&incoming.git_root)
             .execute(pool),
     )
     .await
@@ -302,8 +326,318 @@ fn record_from_row(row: &PgRow) -> Result<SessionRecord, String> {
         tool_counts: row.try_get("tool_counts").map_err(|err| err.to_string())?,
         has_writes: row.try_get("has_writes").map_err(|err| err.to_string())?,
         bytes: row.try_get("bytes").map_err(|err| err.to_string())?,
+        project_id: row.try_get("project_id").map_err(|err| err.to_string())?,
+        cwd: row.try_get("cwd").map_err(|err| err.to_string())?,
+        git_remote: row.try_get("git_remote").map_err(|err| err.to_string())?,
+        git_root: row.try_get("git_root").map_err(|err| err.to_string())?,
     };
     Ok(db::record_from_fields(fields))
+}
+
+use crate::projects::{
+    can_access, is_owner, normalize_git_remote, CreateProject, Project, ProjectError,
+    UpdateProject, Visibility,
+};
+use crate::schema::MAX_PROJECTS_PER_ORG;
+
+fn map_project_row(row: &PgRow) -> Result<Project, ProjectError> {
+    let visibility_raw: String = row
+        .try_get("visibility")
+        .map_err(|_| ProjectError::NotFound)?;
+    let visibility = Visibility::parse(&visibility_raw).ok_or(ProjectError::BadVisibility)?;
+    Ok(Project {
+        project_id: row
+            .try_get("project_id")
+            .map_err(|_| ProjectError::NotFound)?,
+        name: row.try_get("name").map_err(|_| ProjectError::NotFound)?,
+        git_remote: row
+            .try_get("git_remote")
+            .map_err(|_| ProjectError::NotFound)?,
+        visibility,
+        created_by: row
+            .try_get("created_by")
+            .map_err(|_| ProjectError::NotFound)?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|_| ProjectError::NotFound)?,
+        updated_at: row
+            .try_get("updated_at")
+            .map_err(|_| ProjectError::NotFound)?,
+    })
+}
+
+pub(crate) async fn get_project(
+    pool: &PgPool,
+    org_id: &str,
+    project_id: &str,
+) -> Result<Option<Project>, ProjectError> {
+    let row = sqlx::query(
+        "SELECT project_id, name, git_remote, visibility, created_by, created_at, updated_at
+         FROM projects WHERE org_id = $1 AND project_id = $2",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| ProjectError::NotFound)?;
+    row.as_ref().map(map_project_row).transpose()
+}
+
+pub(crate) async fn project_member_role(
+    pool: &PgPool,
+    org_id: &str,
+    project_id: &str,
+    user_id: &str,
+) -> Result<Option<String>, ProjectError> {
+    sqlx::query_scalar(
+        "SELECT role FROM project_members
+         WHERE org_id = $1 AND project_id = $2 AND user_id = $3",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| ProjectError::NotFound)
+}
+
+pub(crate) async fn list_projects(
+    pool: &PgPool,
+    org_id: &str,
+    user_id: &str,
+) -> Result<Vec<Project>, ProjectError> {
+    let rows = sqlx::query(
+        "SELECT project_id, name, git_remote, visibility, created_by, created_at, updated_at
+         FROM projects WHERE org_id = $1 ORDER BY updated_at DESC",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|_| ProjectError::NotFound)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let project = map_project_row(&row)?;
+        let member = project_member_role(pool, org_id, &project.project_id, user_id)
+            .await?
+            .is_some();
+        if can_access(&project, user_id, member) {
+            out.push(project);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn create_project(
+    pool: &PgPool,
+    org_id: &str,
+    user_id: &str,
+    body: &CreateProject,
+) -> Result<Project, ProjectError> {
+    let name = body.name.trim();
+    if name.is_empty() || name.len() > 200 {
+        return Err(ProjectError::BadName);
+    }
+    let git_remote = body.git_remote.as_deref().and_then(normalize_git_remote);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE org_id = $1")
+        .bind(org_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|_| ProjectError::NotFound)?;
+    if count >= MAX_PROJECTS_PER_ORG {
+        return Err(ProjectError::Limit);
+    }
+    if let Some(remote) = &git_remote {
+        let taken: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM projects WHERE org_id = $1 AND git_remote = $2")
+                .bind(org_id)
+                .bind(remote)
+                .fetch_optional(pool)
+                .await
+                .map_err(|_| ProjectError::NotFound)?;
+        if taken.is_some() {
+            return Err(ProjectError::RemoteTaken);
+        }
+    }
+    let project_id = format!(
+        "proj_{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let now = db::now();
+    sqlx::query(
+        "INSERT INTO projects (
+            org_id, project_id, name, git_remote, visibility, created_by, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
+    )
+    .bind(org_id)
+    .bind(&project_id)
+    .bind(name)
+    .bind(&git_remote)
+    .bind(body.visibility.as_str())
+    .bind(user_id)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(|_| ProjectError::NotFound)?;
+    sqlx::query(
+        "INSERT INTO project_members (org_id, project_id, user_id, role, created_at)
+         VALUES ($1, $2, $3, 'owner', $4)",
+    )
+    .bind(org_id)
+    .bind(&project_id)
+    .bind(user_id)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(|_| ProjectError::NotFound)?;
+    get_project(pool, org_id, &project_id)
+        .await?
+        .ok_or(ProjectError::NotFound)
+}
+
+pub(crate) async fn update_project(
+    pool: &PgPool,
+    org_id: &str,
+    project_id: &str,
+    user_id: &str,
+    body: &UpdateProject,
+) -> Result<Project, ProjectError> {
+    let project = get_project(pool, org_id, project_id)
+        .await?
+        .ok_or(ProjectError::NotFound)?;
+    let role = project_member_role(pool, org_id, project_id, user_id).await?;
+    if !is_owner(&project, user_id, role.as_deref()) {
+        return Err(ProjectError::Forbidden);
+    }
+    let name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(project.name.as_str());
+    if name.len() > 200 {
+        return Err(ProjectError::BadName);
+    }
+    let visibility = body.visibility.unwrap_or(project.visibility);
+    let git_remote = match &body.git_remote {
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => Some(normalize_git_remote(raw).ok_or(ProjectError::BadName)?),
+        None => project.git_remote.clone(),
+    };
+    if let Some(remote) = &git_remote {
+        let taken: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM projects WHERE org_id = $1 AND git_remote = $2 AND project_id <> $3",
+        )
+        .bind(org_id)
+        .bind(remote)
+        .bind(project_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| ProjectError::NotFound)?;
+        if taken.is_some() {
+            return Err(ProjectError::RemoteTaken);
+        }
+    }
+    let now = db::now();
+    sqlx::query(
+        "UPDATE projects SET name = $3, git_remote = $4, visibility = $5, updated_at = $6
+         WHERE org_id = $1 AND project_id = $2",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .bind(name)
+    .bind(&git_remote)
+    .bind(visibility.as_str())
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(|_| ProjectError::NotFound)?;
+    get_project(pool, org_id, project_id)
+        .await?
+        .ok_or(ProjectError::NotFound)
+}
+
+pub(crate) async fn add_project_member(
+    pool: &PgPool,
+    org_id: &str,
+    project_id: &str,
+    actor_id: &str,
+    member_id: &str,
+    role: &str,
+) -> Result<(), ProjectError> {
+    let project = get_project(pool, org_id, project_id)
+        .await?
+        .ok_or(ProjectError::NotFound)?;
+    let actor_role = project_member_role(pool, org_id, project_id, actor_id).await?;
+    if !is_owner(&project, actor_id, actor_role.as_deref()) {
+        return Err(ProjectError::Forbidden);
+    }
+    if role != "owner" && role != "member" {
+        return Err(ProjectError::BadVisibility);
+    }
+    let now = db::now();
+    sqlx::query(
+        "INSERT INTO project_members (org_id, project_id, user_id, role, created_at)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (org_id, project_id, user_id) DO UPDATE SET role = EXCLUDED.role",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .bind(member_id)
+    .bind(role)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(|_| ProjectError::NotFound)?;
+    Ok(())
+}
+
+pub(crate) async fn remove_project_member(
+    pool: &PgPool,
+    org_id: &str,
+    project_id: &str,
+    actor_id: &str,
+    member_id: &str,
+) -> Result<(), ProjectError> {
+    let project = get_project(pool, org_id, project_id)
+        .await?
+        .ok_or(ProjectError::NotFound)?;
+    let actor_role = project_member_role(pool, org_id, project_id, actor_id).await?;
+    if !is_owner(&project, actor_id, actor_role.as_deref()) {
+        return Err(ProjectError::Forbidden);
+    }
+    sqlx::query(
+        "DELETE FROM project_members
+         WHERE org_id = $1 AND project_id = $2 AND user_id = $3",
+    )
+    .bind(org_id)
+    .bind(project_id)
+    .bind(member_id)
+    .execute(pool)
+    .await
+    .map_err(|_| ProjectError::NotFound)?;
+    Ok(())
+}
+
+pub(crate) async fn session_visible(
+    pool: &PgPool,
+    org_id: &str,
+    user_id: &str,
+    project_id: Option<&str>,
+    session_user_id: Option<&str>,
+) -> Result<bool, ProjectError> {
+    let Some(project_id) = project_id.filter(|value| !value.is_empty()) else {
+        return Ok(session_user_id == Some(user_id));
+    };
+    let Some(project) = get_project(pool, org_id, project_id).await? else {
+        return Ok(false);
+    };
+    let member = project_member_role(pool, org_id, project_id, user_id)
+        .await?
+        .is_some();
+    Ok(can_access(&project, user_id, member))
 }
 
 #[cfg(test)]
@@ -350,6 +684,10 @@ mod tests {
             model: Some("composer".into()),
             model_version: None,
             compaction_summary: None,
+            project_id: None,
+            cwd: None,
+            git_remote: None,
+            git_root: None,
         };
         let stored = upsert(&pool, &org, "user-1", &incoming)
             .await

@@ -100,6 +100,11 @@ export function funName(userId: string, orgId?: string | null): string {
   return pseudonymFor(workspaceId(orgId), userId).slug;
 }
 
+/** Stable Cadri accent for any id (projects, users, etc.). */
+export function accentFor(id: string): string {
+  return PALETTE[fnv1a(id) % PALETTE.length];
+}
+
 /** What to show for a human author. Emails stored on the commit stay off the screen. */
 export function displayAuthorName(userId: string, label: string, orgId?: string | null): string {
   if (SYNTHETIC_IDS.has(userId)) {

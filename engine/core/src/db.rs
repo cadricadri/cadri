@@ -15,7 +15,7 @@ use crate::transcript;
 /// table with a `cwd` column; version 6 drops it. Version 7 keeps the parsed chat,
 /// plans, and tool names, and drops the raw transcript. Versions 2 and 3 predate the
 /// reset to 1 and are dropped.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// Columns derived from `content` by `transcript::parse`, added when upgrading a v1 file.
 const SUMMARY_COLUMNS: &[&str] = &[
@@ -54,6 +54,14 @@ pub(crate) struct IncomingSession {
     /// Accepted from older clients. Not stored.
     #[allow(dead_code)]
     pub compaction_summary: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub git_remote: Option<String>,
+    #[serde(default)]
+    pub git_root: Option<String>,
 }
 
 impl IncomingSession {
@@ -129,6 +137,14 @@ pub(crate) struct SessionRecord {
     pub event_count: u64,
     pub tool_counts: BTreeMap<String, u64>,
     pub has_writes: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_remote: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_root: Option<String>,
 }
 
 /// What `transcript::parse` found in one stored blob.
@@ -247,30 +263,15 @@ fn prepare(connection: &mut Connection) -> rusqlite::Result<()> {
     migrate(connection)
 }
 
-fn drop_cwd_column(connection: &Connection) -> rusqlite::Result<()> {
-    let names = {
-        let mut statement = connection.prepare("PRAGMA table_info(sessions)")?;
-        let names = statement
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        names
-    };
-    if names.iter().any(|name| name == "cwd") {
-        connection.execute_batch("ALTER TABLE sessions DROP COLUMN cwd")?;
-    }
-    Ok(())
-}
-
 pub fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version == SCHEMA_VERSION {
-        return schema::check_sqlite(connection, &schema::SESSIONS)
-            .map_err(rusqlite::Error::InvalidColumnName);
+        return check_session_schema(connection);
     }
     let project = {
         let transaction = connection.transaction()?;
         // Versions 2 and 3 predate the reset to 1 and are dropped. Anything else
-        // unknown is rebuilt empty. Versions 1, 4, 5, and 6 keep their rows.
+        // unknown is rebuilt empty. Versions 1, 4, 5, 6, and 7 keep their rows.
         let project = match version {
             1 => {
                 upgrade_from_v1(&transaction)?;
@@ -280,26 +281,27 @@ pub fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
                 rename_transcripts_table(&transaction)?;
                 true
             }
-            5 | 6 => true,
+            5 | 6 | 7 => true,
             _ => {
                 transaction.execute_batch(
                     "DROP TABLE IF EXISTS transcripts;
                      DROP TABLE IF EXISTS sessions;
+                     DROP TABLE IF EXISTS projects;
+                     DROP TABLE IF EXISTS project_members;
                      DROP TABLE IF EXISTS memory_repos;",
                 )?;
                 transaction.execute_batch(&schema::sqlite_script(&schema::SESSIONS, false))?;
                 false
             }
         };
-        drop_cwd_column(&transaction)?;
         if project {
             project_sessions(&transaction)?;
         }
+        ensure_project_schema(&transaction)?;
         for statement in schema::index_statements(&schema::SESSIONS, true) {
             transaction.execute_batch(&format!("{statement};"))?;
         }
-        schema::check_sqlite(&transaction, &schema::SESSIONS)
-            .map_err(rusqlite::Error::InvalidColumnName)?;
+        check_session_schema(&transaction)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;
         project
@@ -307,6 +309,31 @@ pub fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
     // Rewriting every transcript leaves the old pages allocated until vacuum.
     if project {
         connection.execute_batch("VACUUM")?;
+    }
+    Ok(())
+}
+
+fn check_session_schema(connection: &Connection) -> rusqlite::Result<()> {
+    schema::check_sqlite(connection, &schema::SESSIONS)
+        .map_err(rusqlite::Error::InvalidColumnName)?;
+    schema::check_sqlite(connection, &schema::PROJECTS)
+        .map_err(rusqlite::Error::InvalidColumnName)?;
+    schema::check_sqlite(connection, &schema::PROJECT_MEMBERS)
+        .map_err(rusqlite::Error::InvalidColumnName)?;
+    Ok(())
+}
+
+fn ensure_project_schema(connection: &Connection) -> rusqlite::Result<()> {
+    for column in ["project_id", "cwd", "git_remote", "git_root"] {
+        ensure_column(connection, "sessions", column)?;
+    }
+    connection.execute_batch(&schema::sqlite_script(&schema::PROJECTS, true))?;
+    connection.execute_batch(&schema::sqlite_script(&schema::PROJECT_MEMBERS, true))?;
+    for statement in schema::index_statements(&schema::PROJECTS, true) {
+        connection.execute_batch(&format!("{statement};"))?;
+    }
+    for statement in schema::index_statements(&schema::PROJECT_MEMBERS, true) {
+        connection.execute_batch(&format!("{statement};"))?;
     }
     Ok(())
 }
@@ -509,6 +536,10 @@ pub(crate) struct SessionFields {
     pub tool_counts: Option<String>,
     pub has_writes: bool,
     pub bytes: i64,
+    pub project_id: Option<String>,
+    pub cwd: Option<String>,
+    pub git_remote: Option<String>,
+    pub git_root: Option<String>,
 }
 
 pub(crate) fn record_from_fields(fields: SessionFields) -> SessionRecord {
@@ -554,6 +585,10 @@ pub(crate) fn record_from_fields(fields: SessionFields) -> SessionRecord {
         event_count: user_turns + assistant_turns + tool_calls,
         tool_counts,
         has_writes: fields.has_writes,
+        project_id: fields.project_id,
+        cwd: fields.cwd,
+        git_remote: fields.git_remote,
+        git_root: fields.git_root,
     }
 }
 
@@ -605,6 +640,10 @@ fn row_to_session(row: &rusqlite::Row) -> rusqlite::Result<SessionRecord> {
         tool_counts: row.get("tool_counts")?,
         has_writes: row.get("has_writes")?,
         bytes: row.get("bytes")?,
+        project_id: row.get("project_id")?,
+        cwd: row.get("cwd")?,
+        git_remote: row.get("git_remote")?,
+        git_root: row.get("git_root")?,
     }))
 }
 
@@ -632,7 +671,7 @@ pub(crate) fn upsert(
         .is_none();
     let timestamp = now();
     let sql = schema::session_upsert(schema::Dialect::Sqlite);
-    let values: [&dyn rusqlite::types::ToSql; 22] = [
+    let values: [&dyn rusqlite::types::ToSql; 26] = [
         &org_id,
         &write.thread_id,
         &incoming.hook_event,
@@ -655,6 +694,10 @@ pub(crate) fn upsert(
         &write.tool_calls,
         &write.tool_counts,
         &write.has_writes,
+        &incoming.project_id,
+        &incoming.cwd,
+        &incoming.git_remote,
+        &incoming.git_root,
     ];
     connection.execute(&sql, &values[..])?;
 
@@ -722,6 +765,10 @@ mod tests {
             model: None,
             model_version: None,
             compaction_summary: None,
+            project_id: None,
+            cwd: None,
+            git_remote: None,
+            git_root: None,
         }
     }
 
@@ -764,6 +811,10 @@ mod tests {
                 model: None,
                 model_version: None,
                 compaction_summary: None,
+                project_id: None,
+                cwd: None,
+                git_remote: None,
+                git_root: None,
             },
         )
         .unwrap();
@@ -786,6 +837,10 @@ mod tests {
                 model: None,
                 model_version: None,
                 compaction_summary: None,
+                project_id: None,
+                cwd: None,
+                git_remote: None,
+                git_root: None,
             },
         )
         .unwrap();
@@ -924,6 +979,10 @@ mod tests {
                 model: Some("claude".to_string()),
                 model_version: Some("4".to_string()),
                 compaction_summary: Some("summary".to_string()),
+                project_id: None,
+                cwd: None,
+                git_remote: None,
+                git_root: None,
             },
         )
         .unwrap();
@@ -967,6 +1026,10 @@ mod tests {
                 model: None,
                 model_version: None,
                 compaction_summary: None,
+                project_id: None,
+                cwd: None,
+                git_remote: None,
+                git_root: None,
             },
         )
         .unwrap();
@@ -1073,7 +1136,8 @@ mod tests {
             .unwrap();
         migrate(&mut connection).unwrap();
         assert_eq!(user_version(&connection), SCHEMA_VERSION);
-        assert!(!has_column(&connection, "sessions", "cwd"));
+        assert!(has_column(&connection, "sessions", "cwd"));
+        assert!(has_column(&connection, "sessions", "project_id"));
         let listed = list(&connection, "default").unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].prompt.as_deref(), Some("install the vercel cli"));
@@ -1116,7 +1180,7 @@ mod tests {
             .unwrap();
         migrate(&mut connection).unwrap();
         assert_eq!(user_version(&connection), SCHEMA_VERSION);
-        assert!(!has_column(&connection, "sessions", "cwd"));
+        assert!(has_column(&connection, "sessions", "cwd"));
         let listed = list(&connection, "default").unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].session_id, "kept");
@@ -1124,7 +1188,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_from_v5_drops_cwd_and_keeps_rows() {
+    fn upgrade_from_v5_keeps_cwd_and_rows() {
         let mut connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(
@@ -1158,10 +1222,11 @@ mod tests {
             .unwrap();
         migrate(&mut connection).unwrap();
         assert_eq!(user_version(&connection), SCHEMA_VERSION);
-        assert!(!has_column(&connection, "sessions", "cwd"));
+        assert!(has_column(&connection, "sessions", "cwd"));
         let listed = list(&connection, "default").unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].session_id, "kept");
+        assert_eq!(listed[0].cwd.as_deref(), Some("/secret/folder"));
         assert_eq!(listed[0].prompt.as_deref(), Some("hello"));
     }
 

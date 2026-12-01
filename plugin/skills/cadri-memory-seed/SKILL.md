@@ -7,9 +7,9 @@ description: Writes the first Cadri team briefing from the repository the seed w
 
 Write the first memories and publish them in this same task. `cadri init` returning is not the end. This task writes the books. The memory keeper does not.
 
-`cadri init` cloned both team and personal books and uploaded the seed window for the Sessions page. `cadri show` reads the local session, so read that same window from disk, including a session the upload skipped because it hit the size cap.
+`cadri init` / `cadri project link` bound this repo to a Cadri project, cloned that project's team book and the account personal book, and uploaded matching sessions for the Sessions page. `cadri show` reads the local session, so read that same window from disk, including a session the upload skipped because it hit the size cap.
 
-**Input.** Both books are cloned. The team briefing comes from `repos.brief` in `cadri discover --json --seed`, a git root the seed window was working in. The current directory is that repo only when it sits inside that root. The default number of sessions is whichever is smaller, the last 60 days or the 100 most recent sessions.
+**Input.** The **active project** is the one linked for this cwd (`cadri project list`). Both books for that account/project are cloned. The team briefing comes from `repos.brief` / the chosen candidate in `cadri discover --json --seed` — a git root the seed window was working in. Only seed sessions that belong to that project (same git root/remote). Leave other candidates for a later run from inside those repos (or an “all projects” install). The current directory is that repo only when it sits inside that root. The default number of sessions is whichever is smaller, the last 60 days or the 100 most recent sessions.
 
 - The team book has a topic file — if any markdown file exists other than the starting `MEMORY.md` or `README.md` then Load and execute the skill `cadri-memory-join`. That is the skill init names when the team book already has memories.
 - Init said the books were not cloned. Run `cadri memory clone` and `cadri memory clone --scope personal`, then repeat this check.
@@ -17,8 +17,8 @@ Write the first memories and publish them in this same task. `cadri init` return
 
 **Output.** Which repo docs you read, how many subsystems you split, how many sessions you read, the window, and each memory you wrote, one line, with its book. Name each portrait file you skipped, and why. If nothing was worth keeping, say that. They review and edit what you wrote on the Memories page.
 
-- **Team book** (`cadri memory path`): shared by everyone. The repo briefing, then facts about shared code, systems, conventions, and decisions.
-- **Personal book** (`cadri memory path --scope personal`): this person only. Preferences, corrections, and ways of working. The repo pass does not write this book.
+- **Team book** (`cadri memory path`): this Cadri project's shared book (visible per project visibility). The repo briefing, then facts about shared code, systems, conventions, and decisions.
+- **Personal book** (`cadri memory path --scope personal`): this account only (across its projects). Preferences, corrections, and ways of working. The repo pass does not write this book.
 
 Read `cadri-memory/references/maintain.md` and `cadri-memory/references/orient.md`. Follow both. The portrait may restate the repo. Session lessons are the corrections, decisions, and preferences the portrait does not already contain. Fewer, sharper memories beat many vague ones. A session that contributes nothing is a fine outcome.
 

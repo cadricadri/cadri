@@ -756,6 +756,7 @@ fn route_template(path: &str) -> &'static str {
         "/metrics" => "/metrics",
         "/api/auth/config" => "/api/auth/config",
         "/api/me" => "/api/me",
+        "/api/projects" => "/api/projects",
         "/api/sessions" => "/api/sessions",
         "/api/transcripts" => "/api/sessions",
         "/api/memories" => "/api/memories",
@@ -782,10 +783,15 @@ fn route_template(path: &str) -> &'static str {
         "/auth/device/token" => "/auth/device/token",
         "/auth/refresh" => "/auth/refresh",
         _ if is_session_route(path) => "/api/sessions/{session_id}",
+        _ if is_project_route(path) => "/api/projects/{project_id}",
         _ if path.starts_with("/api/memories/blob/") => "/api/memories/blob/{sha}",
         _ if is_git_route(path) => "/git/{book}/{path}",
         _ => auth_id_route(path).unwrap_or("unmatched"),
     }
+}
+
+fn is_project_route(path: &str) -> bool {
+    path.starts_with("/api/projects/")
 }
 
 /// Routes whose only variable segment is an object id. The id is not a label.

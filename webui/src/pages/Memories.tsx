@@ -3,6 +3,7 @@ import { useSearchParams } from "react-router";
 import type { Me } from "../ee/workos";
 import { funName } from "../funNames";
 import { Page } from "../page";
+import { loadProjects, type Project } from "../projects";
 import { useSession } from "../session";
 import { applySave } from "./memories/blame";
 import {
@@ -12,6 +13,7 @@ import {
   loadMemoryBlame,
   loadMemoryBook,
   loadMemoryLog,
+  memoryQuery,
   memoryScopeFromParam,
   peekMemoryBook,
   prefetchBlobs,
@@ -55,18 +57,20 @@ export default function Memories() {
   const [notice, setNotice] = useState<Notice | null>(null);
   const [draftDirectory, setDraftDirectory] = useState<string | null>(null);
   const [sessions, setSessions] = useState<SessionRow[] | null>(null);
-  const [teamLessons, setTeamLessons] = useState<boolean | null>(() => {
-    const cached = peekMemoryBook("team");
-    return cached ? hasTopicFile(cached.files) : null;
-  });
+  const [projects, setProjects] = useState<Project[]>([]);
   const request = useRef(0);
   const blamedPaths = useRef(new Set<string>());
-  const seenScope = useRef<MemoryScope>("team");
+  const seenBook = useRef("");
   const filePath = params.get("file");
   const tabParam = params.get("tab");
   const tab: FileTab = tabParam === "code" || tabParam === "blame" ? "code" : "preview";
   const committed = params.get("view") === "committed";
   const scope: MemoryScope = memoryScopeFromParam(params.get("scope"));
+  const projectId = scope === "team" ? params.get("project") : null;
+  const [teamLessons, setTeamLessons] = useState<boolean | null>(() => {
+    const cached = peekMemoryBook("team", projectId);
+    return cached ? hasTopicFile(cached.files) : null;
+  });
   const picked = pickFile(store, filePath);
   const file: LoadedFile | null = picked && picked.content !== null ? { ...picked, content: picked.content } : null;
   const pending = picked && picked.content === null ? picked : null;
@@ -80,10 +84,48 @@ export default function Memories() {
     }
   }, [store]);
 
+  useEffect(() => {
+    let cancel = false;
+    void loadProjects(session.headers()).then((rows) => {
+      if (!cancel) {
+        setProjects(rows);
+      }
+    });
+    return () => {
+      cancel = true;
+    };
+  }, [session]);
+
+  useEffect(() => {
+    if (scope !== "team" || projects.length === 0) {
+      return;
+    }
+    if (projectId && projects.some((project) => project.project_id === projectId)) {
+      return;
+    }
+    const first = projects[0]?.project_id;
+    if (!first) {
+      return;
+    }
+    setParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        next.set("project", first);
+        return next;
+      },
+      { replace: true },
+    );
+  }, [scope, projects, projectId, setParams]);
+
   const load = useCallback(async () => {
     const id = ++request.current;
     setMemoryIdentity(session.me);
-    const known = peekMemoryBook(scope);
+    if (scope === "team" && !projectId) {
+      setStore(null);
+      setStatus(projects.length === 0 ? "No projects yet. Create one with cadri project link." : "Loading…");
+      return;
+    }
+    const known = peekMemoryBook(scope, projectId);
     if (known) {
       setStore(readStore(known));
       setStatus("");
@@ -91,13 +133,13 @@ export default function Memories() {
       setStatus("Loading…");
     }
     try {
-      const store = await loadMemoryBook(scope, session.headers(), filePathRef.current);
+      const store = await loadMemoryBook(scope, session.headers(), filePathRef.current, projectId);
       if (id !== request.current) {
         return;
       }
       if (store.tip !== known?.tip) {
         blamedPaths.current.clear();
-        historyScope.current = null;
+        historyBook.current = null;
       }
       setStore(readStore(store));
       setStatus("");
@@ -120,17 +162,18 @@ export default function Memories() {
       setStore(null);
       setStatus(error instanceof Error ? `Could not load memories: ${error.message}` : "Could not load memories.");
     }
-  }, [session, scope]);
+  }, [session, scope, projectId]);
 
   useEffect(() => {
-    if (seenScope.current !== scope) {
-      seenScope.current = scope;
+    const key = `${scope}:${projectId ?? ""}`;
+    if (seenBook.current !== key) {
+      seenBook.current = key;
       setStore(null);
       setEditing(false);
       setDraftDirectory(null);
     }
     void load();
-  }, [load, scope]);
+  }, [load, scope, projectId]);
 
   const awaitingFirstMemory = store !== null && !hasTopicFile(store.files);
   useEffect(() => {
@@ -138,7 +181,7 @@ export default function Memories() {
       return;
     }
     let cancel = false;
-    void loadMemoryBook("team", session.headers(), null)
+    void loadMemoryBook("team", session.headers(), null, projectId)
       .then((book) => {
         if (!cancel) {
           setTeamLessons(hasTopicFile(book.files));
@@ -152,7 +195,7 @@ export default function Memories() {
     return () => {
       cancel = true;
     };
-  }, [scope, session]);
+  }, [scope, projectId, session]);
   const joining = scope === "personal" && teamLessons === true;
   const joinPending = scope === "personal" && awaitingFirstMemory && teamLessons === null;
   useEffect(() => {
@@ -185,7 +228,7 @@ export default function Memories() {
 
     const watchBook = async () => {
       try {
-        const response = await fetch(treeUrl(scope), {
+        const response = await fetch(treeUrl(scope, projectId), {
           headers: { ...session.headers(), "if-none-match": '"empty"' },
         });
         if (cancel || response.status === 304 || !response.ok) {
@@ -196,7 +239,7 @@ export default function Memories() {
           return;
         }
         const next = readStore(storeFromTree(tree, null));
-        rememberMemoryBook(scope, next);
+        rememberMemoryBook(scope, next, projectId);
         setStore(next);
       } catch {
         /* The next poll retries. */
@@ -212,16 +255,16 @@ export default function Memories() {
       cancel = true;
       window.clearInterval(id);
     };
-  }, [awaitingFirstMemory, scope, session]);
+  }, [awaitingFirstMemory, scope, projectId, session]);
 
   const ensureBlame = useCallback(
     (path: string) => {
-      const key = `${scope}:${path}`;
+      const key = `${scope}:${projectId ?? ""}:${path}`;
       if (blamedPaths.current.has(key)) {
         return;
       }
       blamedPaths.current.add(key);
-      void loadMemoryBlame(scope, path, session.headers())
+      void loadMemoryBlame(scope, path, session.headers(), projectId)
         .then((blame) => {
           setStore((current) => {
             if (!current) {
@@ -237,7 +280,7 @@ export default function Memories() {
           blamedPaths.current.delete(key);
         });
     },
-    [scope, session],
+    [scope, projectId, session],
   );
 
   useLayoutEffect(() => {
@@ -257,7 +300,7 @@ export default function Memories() {
     const { path, blob } = pending;
     let cancel = false;
     setFileError(null);
-    loadBlob(scope, blob, session.headers())
+    loadBlob(scope, blob, session.headers(), projectId)
       .then((text) => {
         if (!cancel) {
           setStore((current) => withText(current, path, blob, text));
@@ -271,32 +314,33 @@ export default function Memories() {
     return () => {
       cancel = true;
     };
-  }, [pending, scope, session]);
+  }, [pending, scope, projectId, session]);
 
-  const prefetchKey = store ? `${scope}:${store.tip ?? ""}` : null;
+  const prefetchKey = store ? `${scope}:${projectId ?? ""}:${store.tip ?? ""}` : null;
   useEffect(() => {
     if (!store || prefetchKey === null) {
       return;
     }
-    return prefetchBlobs(scope, store, filePathRef.current, session.headers());
+    return prefetchBlobs(scope, store, filePathRef.current, session.headers(), projectId);
     // Runs once per tip: later store edits do not change which blobs exist.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefetchKey]);
 
-  const historyScope = useRef<MemoryScope | null>(null);
+  const historyBook = useRef<string | null>(null);
   const ensureHistory = useCallback(() => {
-    if (historyScope.current === scope) {
+    const key = `${scope}:${projectId ?? ""}`;
+    if (historyBook.current === key) {
       return;
     }
-    historyScope.current = scope;
-    void loadMemoryLog(scope, session.headers())
+    historyBook.current = key;
+    void loadMemoryLog(scope, session.headers(), projectId)
       .then((commits) => {
         setStore((current) => (current ? { ...current, commits } : current));
       })
       .catch(() => {
-        historyScope.current = null;
+        historyBook.current = null;
       });
-  }, [scope, session]);
+  }, [scope, projectId, session]);
 
   useEffect(() => {
     if (committed) {
@@ -360,9 +404,26 @@ export default function Memories() {
       const next = new URLSearchParams(current);
       if (nextScope === "team") {
         next.delete("scope");
+        if (!next.get("project") && projects[0]?.project_id) {
+          next.set("project", projects[0].project_id);
+        }
       } else {
         next.set("scope", "personal");
+        next.delete("project");
       }
+      next.delete("file");
+      next.delete("view");
+      return next;
+    });
+  }
+
+  function showProject(nextProject: string): void {
+    setParams((current) => {
+      const next = new URLSearchParams(current);
+      next.delete("scope");
+      next.set("project", nextProject);
+      next.delete("file");
+      next.delete("view");
       return next;
     });
   }
@@ -390,7 +451,7 @@ export default function Memories() {
     }
     const id = ++request.current;
     try {
-      const response = await fetch(commitsUrl(scope), {
+      const response = await fetch(commitsUrl(scope, projectId), {
         method: "POST",
         headers: { "content-type": "application/json", ...session.headers() },
         body: JSON.stringify(diff),
@@ -411,8 +472,8 @@ export default function Memories() {
       );
       const next = mergeSaved((await response.json()) as MemoryTree, next_, written);
       blamedPaths.current.clear();
-      historyScope.current = null;
-      rememberMemoryBook(scope, next);
+      historyBook.current = null;
+      rememberMemoryBook(scope, next, projectId);
       setStore(next);
       setStatus("");
       if (openPath) {
@@ -580,13 +641,57 @@ export default function Memories() {
       title="Memories"
       fill
       actions={
-        <div className="memory-switch" role="group" aria-label="Memory scope">
-          <button type="button" aria-pressed={scope === "team"} onClick={() => showScope("team")}>
-            Team
-          </button>
-          <button type="button" aria-pressed={scope === "personal"} onClick={() => showScope("personal")}>
-            Me
-          </button>
+        <div className="memory-actions">
+          {/*
+            Team memory is per project, personal is per account. One control picks
+            the project (and implies team); Me is the personal book beside it.
+          */}
+          <div className="memory-switch memory-book-switch" role="group" aria-label="Memory book">
+            {projects.length > 0 ? (
+              <label
+                className={
+                  scope === "team" ? "memory-project-pick is-active" : "memory-project-pick"
+                }
+                onMouseDown={() => {
+                  if (scope === "team") {
+                    return;
+                  }
+                  const fallback = projectId || projects[0]?.project_id;
+                  if (fallback) {
+                    showProject(fallback);
+                  }
+                }}
+              >
+                <span className="sr-only">Project team book</span>
+                <select
+                  value={projectId ?? projects[0]?.project_id ?? ""}
+                  aria-label="Project team book"
+                  onChange={(event) => showProject(event.target.value)}
+                >
+                  {projects.map((project) => (
+                    <option key={project.project_id} value={project.project_id}>
+                      {project.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <button
+                type="button"
+                aria-pressed={scope === "team"}
+                onClick={() => showScope("team")}
+              >
+                Team
+              </button>
+            )}
+            <button
+              type="button"
+              aria-pressed={scope === "personal"}
+              onClick={() => showScope("personal")}
+            >
+              Me
+            </button>
+          </div>
         </div>
       }
     >
@@ -607,7 +712,9 @@ export default function Memories() {
               </button>
             </div>
           </div>
-          {store && committed ? <CommitLog commits={store.commits} scope={scope} onOpen={openFile} /> : null}
+          {store && committed ? (
+            <CommitLog commits={store.commits} scope={scope} projectId={projectId} onOpen={openFile} />
+          ) : null}
           {store && !committed ? (
             <div className="memory-workspace">
               <FileTree
@@ -683,12 +790,13 @@ export default function Memories() {
   );
 }
 
-function commitsUrl(scope: MemoryScope): string {
-  return scope === "personal" ? "/api/memories/commits?view=tree&scope=personal" : "/api/memories/commits?view=tree";
+function commitsUrl(scope: MemoryScope, projectId?: string | null): string {
+  const query = memoryQuery(scope, projectId);
+  return query ? `/api/memories/commits${query}&view=tree` : "/api/memories/commits?view=tree";
 }
 
-function treeUrl(scope: MemoryScope): string {
-  return scope === "personal" ? "/api/memories/tree?scope=personal" : "/api/memories/tree";
+function treeUrl(scope: MemoryScope, projectId?: string | null): string {
+  return `/api/memories/tree${memoryQuery(scope, projectId)}`;
 }
 
 /** What an empty book should tell the reader, from how far session upload has gotten. */

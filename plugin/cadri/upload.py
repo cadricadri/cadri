@@ -31,11 +31,16 @@ def without_secrets(payload: dict[str, Any]) -> dict[str, Any]:
     return {**payload, "content": cleaned}
 
 
-def post_session(base: str, payload: dict[str, Any], timeout: float = UPLOAD_TIMEOUT_SECONDS) -> tuple[int, dict]:
+def post_session(
+    base: str,
+    payload: dict[str, Any],
+    timeout: float = UPLOAD_TIMEOUT_SECONDS,
+    account: str | None = None,
+) -> tuple[int, dict]:
     payload = without_secrets(payload)
     url = f"{base.rstrip('/')}/api/sessions"
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    headers.update(cadri_auth.auth_headers(base, REFRESH_TIMEOUT_SECONDS))
+    headers.update(cadri_auth.auth_headers(base, REFRESH_TIMEOUT_SECONDS, account=account))
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),

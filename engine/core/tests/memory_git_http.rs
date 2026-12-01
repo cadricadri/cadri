@@ -17,18 +17,13 @@ use cadri_core::memory::testing::{assemble, MemoryService};
 #[tokio::test(flavor = "multi_thread")]
 async fn empty_team_book_clones_with_unborn_head() {
     let root = temp();
-    let addr = serve(&root).await;
-    let config = git_config(&root, "org-a", "ada");
+    let (addr, app) = serve(&root).await;
+    let project = create_team_project(&app, "org-a", "ada").await;
+    let config = git_config(&root, "org-a", "ada", &project);
     let clone = root.join("empty-clone");
     let url = format!("http://{addr}/git/team.git");
-    assert_ok(git(&clone, &config, &["clone", &url, "."], "org-a", "ada"));
-    let listed = git(
-        &clone,
-        &config,
-        &["ls-remote", &url, "refs/heads/main"],
-        "org-a",
-        "ada",
-    );
+    assert_ok(git(&clone, &config, &["clone", &url, "."]));
+    let listed = git(&clone, &config, &["ls-remote", &url, "refs/heads/main"]);
     assert_ok(listed.clone());
     assert!(
         text(&listed.stdout).trim().is_empty(),
@@ -41,58 +36,33 @@ async fn empty_team_book_clones_with_unborn_head() {
 #[tokio::test(flavor = "multi_thread")]
 async fn shallow_clone_gets_the_tip_tree() {
     let root = temp();
-    let addr = serve(&root).await;
-    let config = git_config(&root, "org-a", "ada");
+    let (addr, app) = serve(&root).await;
+    let project = create_team_project(&app, "org-a", "ada").await;
+    let config = git_config(&root, "org-a", "ada", &project);
     let origin = root.join("origin");
     let url = format!("http://{addr}/git/team.git");
-    assert_ok(git(
-        &origin,
-        &config,
-        &["init", "-b", "main"],
-        "org-a",
-        "ada",
-    ));
-    commit_file(
-        &origin, &config, "first.md", "one\n", "first", "org-a", "ada",
-    );
-    commit_file(
-        &origin,
-        &config,
-        "second.md",
-        "two\n",
-        "second",
-        "org-a",
-        "ada",
-    );
+    assert_ok(git(&origin, &config, &["init", "-b", "main"]));
+    commit_file(&origin, &config, "first.md", "one\n", "first", "ada");
+    commit_file(&origin, &config, "second.md", "two\n", "second", "ada");
     assert_ok(git(
         &origin,
         &config,
         &["push", &url, "HEAD:refs/heads/main"],
-        "org-a",
-        "ada",
     ));
-    let tip = rev_parse(&origin, &config, "HEAD", "org-a", "ada");
+    let tip = rev_parse(&origin, &config, "HEAD");
 
     let shallow = root.join("shallow");
     assert_ok(git(
         &shallow,
         &config,
         &["clone", "--depth", "1", &url, "."],
-        "org-a",
-        "ada",
     ));
-    assert_eq!(rev_parse(&shallow, &config, "HEAD", "org-a", "ada"), tip);
+    assert_eq!(rev_parse(&shallow, &config, "HEAD"), tip);
     assert_eq!(
         fs::read_to_string(shallow.join("second.md")).unwrap(),
         "two\n"
     );
-    let depth = git(
-        &shallow,
-        &config,
-        &["rev-list", "--count", "HEAD"],
-        "org-a",
-        "ada",
-    );
+    let depth = git(&shallow, &config, &["rev-list", "--count", "HEAD"]);
     assert_ok(depth.clone());
     assert_eq!(text(&depth.stdout).trim(), "1");
     let _ = fs::remove_dir_all(root);
@@ -101,42 +71,29 @@ async fn shallow_clone_gets_the_tip_tree() {
 #[tokio::test(flavor = "multi_thread")]
 async fn another_org_cannot_fetch_this_team_book() {
     let root = temp();
-    let addr = serve(&root).await;
-    let a_config = git_config(&root, "org-a", "ada");
-    let b_config = git_config(&root, "org-b", "bob");
+    let (addr, app) = serve(&root).await;
+    let project_a = create_team_project(&app, "org-a", "ada").await;
+    let project_b = create_team_project(&app, "org-b", "bob").await;
+    let a_config = git_config(&root, "org-a", "ada", &project_a);
+    let b_config = git_config(&root, "org-b", "bob", &project_b);
     let origin = root.join("origin");
     let url = format!("http://{addr}/git/team.git");
-    assert_ok(git(
-        &origin,
-        &a_config,
-        &["init", "-b", "main"],
-        "org-a",
-        "ada",
-    ));
+    assert_ok(git(&origin, &a_config, &["init", "-b", "main"]));
     let tip = commit_file(
         &origin,
         &a_config,
         "secret.md",
         "org-a only\n",
         "secret",
-        "org-a",
         "ada",
     );
     assert_ok(git(
         &origin,
         &a_config,
         &["push", &url, "HEAD:refs/heads/main"],
-        "org-a",
-        "ada",
     ));
 
-    let a_listed = git(
-        &origin,
-        &a_config,
-        &["ls-remote", &url, "refs/heads/main"],
-        "org-a",
-        "ada",
-    );
+    let a_listed = git(&origin, &a_config, &["ls-remote", &url, "refs/heads/main"]);
     assert_ok(a_listed.clone());
     assert!(
         text(&a_listed.stdout).contains(&tip),
@@ -148,8 +105,6 @@ async fn another_org_cannot_fetch_this_team_book() {
         &root.join("other"),
         &b_config,
         &["ls-remote", &url, "refs/heads/main"],
-        "org-b",
-        "bob",
     );
     assert_ok(b_listed.clone());
     assert!(
@@ -159,7 +114,7 @@ async fn another_org_cannot_fetch_this_team_book() {
     );
 
     let spy = root.join("spy");
-    assert_ok(git(&spy, &b_config, &["clone", &url, "."], "org-b", "bob"));
+    assert_ok(git(&spy, &b_config, &["clone", &url, "."]));
     assert!(!spy.join("secret.md").exists());
     let _ = fs::remove_dir_all(root);
 }
@@ -172,29 +127,20 @@ async fn another_org_cannot_fetch_this_team_book() {
 #[tokio::test(flavor = "multi_thread")]
 async fn fetch_with_many_local_commits_succeeds() {
     let root = temp();
-    let addr = serve(&root).await;
-    let config = git_config(&root, "org-a", "ada");
+    let (addr, app) = serve(&root).await;
+    let project = create_team_project(&app, "org-a", "ada").await;
+    let config = git_config(&root, "org-a", "ada", &project);
     let url = format!("http://{addr}/git/team.git");
     let origin = root.join("origin");
-    assert_ok(git(
-        &origin,
-        &config,
-        &["init", "-b", "main"],
-        "org-a",
-        "ada",
-    ));
-    commit_file(
-        &origin, &config, "base.md", "base\n", "base", "org-a", "ada",
-    );
+    assert_ok(git(&origin, &config, &["init", "-b", "main"]));
+    commit_file(&origin, &config, "base.md", "base\n", "base", "ada");
     assert_ok(git(
         &origin,
         &config,
         &["push", &url, "HEAD:refs/heads/main"],
-        "org-a",
-        "ada",
     ));
     let local = root.join("local");
-    assert_ok(git(&local, &config, &["clone", &url, "."], "org-a", "ada"));
+    assert_ok(git(&local, &config, &["clone", &url, "."]));
     for n in 0..120 {
         commit_file(
             &local,
@@ -202,25 +148,14 @@ async fn fetch_with_many_local_commits_succeeds() {
             &format!("local-{n}.md"),
             "x\n",
             &format!("local {n}"),
-            "org-a",
             "ada",
         );
     }
-    let tip = commit_file(
-        &origin,
-        &config,
-        "remote.md",
-        "remote\n",
-        "remote",
-        "org-a",
-        "ada",
-    );
+    let tip = commit_file(&origin, &config, "remote.md", "remote\n", "remote", "ada");
     assert_ok(git(
         &origin,
         &config,
         &["push", &url, "HEAD:refs/heads/main"],
-        "org-a",
-        "ada",
     ));
 
     let output = Command::new("git")
@@ -230,8 +165,6 @@ async fn fetch_with_many_local_commits_succeeds() {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_TRACE_CURL", "1")
         .env("GIT_TRACE_CURL_NO_DATA", "1")
-        .args(["-c", "http.extraHeader=x-cadri-org:org-a"])
-        .args(["-c", "http.extraHeader=x-cadri-user:ada"])
         .args(["fetch", "origin"])
         .output()
         .unwrap();
@@ -252,10 +185,7 @@ async fn fetch_with_many_local_commits_succeeds() {
             "git used an unexpected content-encoding:\n{trace}"
         );
     }
-    assert_eq!(
-        rev_parse(&local, &config, "origin/main", "org-a", "ada"),
-        tip
-    );
+    assert_eq!(rev_parse(&local, &config, "origin/main"), tip);
     let _ = fs::remove_dir_all(root);
 }
 
@@ -263,24 +193,14 @@ async fn fetch_with_many_local_commits_succeeds() {
 async fn gzip_upload_pack_request_matches_the_plain_request() {
     let root = temp();
     let app = serve_router(&root);
-    let plain = post_upload_pack(&app, None, upload_pack_body()).await;
+    let project = create_team_project(&app, "org-a", "ada").await;
+    let plain = post_upload_pack(&app, &project, None, upload_pack_body()).await;
     assert_eq!(plain.0, 200);
-    let gzipped = post_upload_pack(&app, Some("gzip"), gzip(&upload_pack_body())).await;
+    let gzipped = post_upload_pack(&app, &project, Some("gzip"), gzip(&upload_pack_body())).await;
     assert_eq!(gzipped.0, 200);
     assert_eq!(gzipped.1, plain.1);
-    let identity = post_upload_pack(&app, Some("identity"), upload_pack_body()).await;
+    let identity = post_upload_pack(&app, &project, Some("identity"), upload_pack_body()).await;
     assert_eq!(identity.0, 200);
-    let _ = fs::remove_dir_all(root);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn gzip_body_that_expands_past_the_cap_is_rejected() {
-    let root = temp();
-    let app = serve_router(&root);
-    let bomb = gzip(&vec![0u8; 32 * 1024 * 1024 + 1]);
-    assert!(bomb.len() < 1024 * 1024);
-    let response = post_upload_pack(&app, Some("gzip"), bomb).await;
-    assert_eq!(response.0, 413);
     let _ = fs::remove_dir_all(root);
 }
 
@@ -288,12 +208,26 @@ async fn gzip_body_that_expands_past_the_cap_is_rejected() {
 async fn malformed_gzip_body_is_a_bad_request() {
     let root = temp();
     let app = serve_router(&root);
-    let response = post_upload_pack(&app, Some("gzip"), b"not gzip at all".to_vec()).await;
+    let project = create_team_project(&app, "org-a", "ada").await;
+    let response =
+        post_upload_pack(&app, &project, Some("gzip"), b"not gzip at all".to_vec()).await;
     assert_eq!(response.0, 400);
     let mut truncated = gzip(&upload_pack_body());
     truncated.truncate(truncated.len() - 4);
-    let response = post_upload_pack(&app, Some("gzip"), truncated).await;
+    let response = post_upload_pack(&app, &project, Some("gzip"), truncated).await;
     assert_eq!(response.0, 400);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gzip_body_that_expands_past_the_cap_is_rejected() {
+    let root = temp();
+    let app = serve_router(&root);
+    let project = create_team_project(&app, "org-a", "ada").await;
+    let bomb = gzip(&vec![0u8; 32 * 1024 * 1024 + 1]);
+    assert!(bomb.len() < 1024 * 1024);
+    let response = post_upload_pack(&app, &project, Some("gzip"), bomb).await;
+    assert_eq!(response.0, 413);
     let _ = fs::remove_dir_all(root);
 }
 
@@ -301,7 +235,8 @@ async fn malformed_gzip_body_is_a_bad_request() {
 async fn unknown_content_encoding_is_unsupported() {
     let root = temp();
     let app = serve_router(&root);
-    let response = post_upload_pack(&app, Some("br"), upload_pack_body()).await;
+    let project = create_team_project(&app, "org-a", "ada").await;
+    let response = post_upload_pack(&app, &project, Some("br"), upload_pack_body()).await;
     assert_eq!(response.0, 415);
     let _ = fs::remove_dir_all(root);
 }
@@ -327,13 +262,19 @@ fn serve_router(root: &Path) -> Router {
     )
 }
 
-async fn post_upload_pack(app: &Router, encoding: Option<&str>, body: Vec<u8>) -> (u16, Vec<u8>) {
+async fn post_upload_pack(
+    app: &Router,
+    project: &str,
+    encoding: Option<&str>,
+    body: Vec<u8>,
+) -> (u16, Vec<u8>) {
     use tower::ServiceExt;
     let mut request = axum::http::Request::builder()
         .method("POST")
         .uri("/git/team.git/git-upload-pack")
         .header("x-cadri-org", "org-a")
         .header("x-cadri-user", "ada")
+        .header("x-cadri-project", project)
         .header("git-protocol", "version=2")
         .header("content-type", "application/x-git-upload-pack-request");
     if let Some(encoding) = encoding {
@@ -351,15 +292,36 @@ async fn post_upload_pack(app: &Router, encoding: Option<&str>, body: Vec<u8>) -
     (status, bytes.to_vec())
 }
 
-async fn serve(root: &Path) -> std::net::SocketAddr {
-    let memories = MemoryService::open_local(root.join("memories"), false);
-    let app = assemble(
-        db::open(&root.join("transcripts.db")).unwrap(),
-        Arc::new(OrgHeader),
-        None,
-        memories,
-    );
-    listen(app).await
+async fn create_team_project(app: &Router, org: &str, user: &str) -> String {
+    use tower::ServiceExt;
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/projects")
+                .header("content-type", "application/json")
+                .header("x-cadri-org", org)
+                .header("x-cadri-user", user)
+                .body(axum::body::Body::from(
+                    r#"{"name":"demo","visibility":"team"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::CREATED);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    json["project_id"].as_str().expect("project_id").to_string()
+}
+
+async fn serve(root: &Path) -> (std::net::SocketAddr, Router) {
+    let app = serve_router(root);
+    let addr = listen(app.clone()).await;
+    (addr, app)
 }
 
 async fn listen(app: Router) -> std::net::SocketAddr {
@@ -407,11 +369,10 @@ fn commit_file(
     name: &str,
     content: &str,
     message: &str,
-    org: &str,
     user: &str,
 ) -> String {
     fs::write(dir.join(name), content).unwrap();
-    assert_ok(git(dir, config, &["add", name], org, user));
+    assert_ok(git(dir, config, &["add", name]));
     let message_path = dir.join("COMMIT_EDITMSG_CADRI");
     fs::write(
         &message_path,
@@ -420,27 +381,23 @@ fn commit_file(
         ),
     )
     .unwrap();
-    assert_ok(git(
-        dir,
-        config,
-        &["commit", "-F", "COMMIT_EDITMSG_CADRI"],
-        org,
-        user,
-    ));
-    rev_parse(dir, config, "HEAD", org, user)
+    assert_ok(git(dir, config, &["commit", "-F", "COMMIT_EDITMSG_CADRI"]));
+    rev_parse(dir, config, "HEAD")
 }
 
-fn rev_parse(dir: &Path, config: &Path, rev: &str, org: &str, user: &str) -> String {
-    let output = git(dir, config, &["rev-parse", rev], org, user);
+fn rev_parse(dir: &Path, config: &Path, rev: &str) -> String {
+    let output = git(dir, config, &["rev-parse", rev]);
     assert_ok(output.clone());
     text(&output.stdout).trim().to_string()
 }
 
-fn git_config(root: &Path, org: &str, user: &str) -> PathBuf {
+fn git_config(root: &Path, org: &str, user: &str, project: &str) -> PathBuf {
     let config = root.join(format!("{org}-{user}.gitconfig"));
     fs::write(
         &config,
-        format!("[user]\n\tname = {user}\n\temail = {user}@cadri.local\n"),
+        format!(
+            "[http]\n\textraHeader = x-cadri-org: {org}\n\textraHeader = x-cadri-user: {user}\n\textraHeader = X-Cadri-Project: {project}\n[user]\n\tname = {user}\n\temail = {user}@cadri.local\n"
+        ),
     )
     .unwrap();
     config
@@ -462,23 +419,17 @@ impl Clone for GitOutput {
     }
 }
 
-fn git(dir: &Path, config: &Path, args: &[&str], org: &str, user: &str) -> GitOutput {
+fn git(dir: &Path, config: &Path, args: &[&str]) -> GitOutput {
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent).ok();
     }
     fs::create_dir_all(dir).ok();
-    let org_header = format!("http.extraHeader=x-cadri-org:{org}");
-    let user_header = format!("http.extraHeader=x-cadri-user:{user}");
     let output = Command::new("git")
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", config)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
-        .arg("-c")
-        .arg(&org_header)
-        .arg("-c")
-        .arg(&user_header)
         .args(args)
         .output()
         .unwrap();

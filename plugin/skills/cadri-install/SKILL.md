@@ -29,7 +29,30 @@ Otherwise:
    - If the Cursor line says `cadri memory` is on the command allowlist, tell the user that once: memory commands run without an approval card, including in the background. That file replaces the command allowlist in Cursor Settings. If the line instead says to add `cadri memory` yourself, tell them that once, in the place it names. It is the only Cursor approval Cadri asks for.
    - If memory was skipped because git is missing, or init says the books were not cloned, explain that git is Cadri's memory storage and ask the user to run `xcode-select --install` when git is missing. Then run `cadri memory clone` and `cadri memory clone --scope personal`. Do not seed or join until both clones exist.
 4. Tell the user their sessions are showing up on the Sessions page, and print the link: https://app.cadri.io/sessions . The page opens as soon as this person's sessions arrive. Memory work continues after that.
-5. Before you read the repo or any sessions, tell the user this usually takes several minutes, and longer when the repo or the window is large. Explain that Cadri reads the repository `cadri init` names — the git root their recent sessions were working in — to write a briefing of the architecture, components, features, and customers, and learns from their previous sessions. When two repos are close, ask which to brief before reading. When init names no repo, skip the briefing. When `cadri init` names `cadri-memory-join`, also say you will read the team book they are joining, so a large book takes longer. Load the skill init names and finish it in this same task. `cadri init` returning is not the end of the install.
+5. Before you read the repo or any sessions, tell the user this usually takes several minutes, and longer when the repo or the window is large.
+
+   **Projects.** Prefer running install from the repo they care about. Run
+   `cadri discover --json --seed` and read `projects.candidates` (each has
+   `path`, `git_remote`, `suggested_name`, `session_count`). Ask how to proceed:
+
+   - **This repo** — only the current working tree (default when they ran install inside one repo).
+   - **Pick** — they choose one or more candidates from the list.
+   - **All listed** — every candidate in that seed window.
+
+   For each chosen repo, ask:
+
+   1. **Display name** — default `suggested_name` (the directory name); they can rename.
+   2. **Who can see it** — `team` (everyone on this Cadri team) or `private` (only this account until they add people later). Say they can change this later.
+
+   Then create/link with
+   `cadri project link --create --name "…" --visibility team|private`
+   (from that repo’s directory) so uploads go only into that project.
+
+   Explain that Cadri briefs each chosen git root and learns only from sessions
+   that match that project. When `cadri init` names `cadri-memory-join`, also say
+   you will read the team book they are joining, so a large book takes longer.
+   Load the skill init names and finish it in this same task. `cadri init`
+   returning is not the end of the install.
    - `cadri-memory-join` — the team book already has memories. Revise that shared book from this repo and these sessions, and write or revise the personal book.
    - `cadri-memory-seed` — the team book has no lessons yet. Write the first briefing from this repo, then the session lessons.
 

@@ -19,9 +19,9 @@ const PREFETCH_PARALLEL = 6;
 
 type Stored = { tip: string | null; files: { path: string; blob: string }[]; directories: string[] };
 
-const trees = new Map<MemoryScope, MemoryStore>();
-const fetchedAt = new Map<MemoryScope, number>();
-const inflight = new Map<MemoryScope, Promise<MemoryStore>>();
+const trees = new Map<string, MemoryStore>();
+const fetchedAt = new Map<string, number>();
+const inflight = new Map<string, Promise<MemoryStore>>();
 const texts = new Map<string, string>();
 const blobsInflight = new Map<string, Promise<string>>();
 let identity = "local.local";
@@ -30,13 +30,20 @@ export function setMemoryIdentity(me: Me | null): void {
   identity = me ? `${me.org_id}.${me.user_id}` : "local.local";
 }
 
-function storageKey(scope: MemoryScope): string {
-  return `${STORAGE_PREFIX}${identity}.${scope}`;
+function bookKey(scope: MemoryScope, projectId?: string | null): string {
+  if (scope === "personal" || !projectId) {
+    return scope;
+  }
+  return `team:${projectId}`;
 }
 
-function readStored(scope: MemoryScope): MemoryStore | null {
+function storageKey(scope: MemoryScope, projectId?: string | null): string {
+  return `${STORAGE_PREFIX}${identity}.${bookKey(scope, projectId)}`;
+}
+
+function readStored(scope: MemoryScope, projectId?: string | null): MemoryStore | null {
   try {
-    const raw = localStorage.getItem(storageKey(scope));
+    const raw = localStorage.getItem(storageKey(scope, projectId));
     if (!raw) {
       return null;
     }
@@ -60,7 +67,7 @@ function readStored(scope: MemoryScope): MemoryStore | null {
   }
 }
 
-function writeStored(scope: MemoryScope, store: MemoryStore): void {
+function writeStored(scope: MemoryScope, store: MemoryStore, projectId?: string | null): void {
   if (store.files.some((file) => file.blob === "")) {
     return;
   }
@@ -70,7 +77,7 @@ function writeStored(scope: MemoryScope, store: MemoryStore): void {
     directories: store.directories,
   };
   try {
-    localStorage.setItem(storageKey(scope), JSON.stringify(stored));
+    localStorage.setItem(storageKey(scope, projectId), JSON.stringify(stored));
   } catch {
     /* Storage may be full or disabled; the page still works without it. */
   }
@@ -95,14 +102,16 @@ export function clearMemoryCaches(): void {
   }
 }
 
-export function peekMemoryBook(scope: MemoryScope): MemoryStore | null {
-  return trees.get(scope) ?? readStored(scope);
+export function peekMemoryBook(scope: MemoryScope, projectId?: string | null): MemoryStore | null {
+  const key = bookKey(scope, projectId);
+  return trees.get(key) ?? readStored(scope, projectId);
 }
 
-export function rememberMemoryBook(scope: MemoryScope, store: MemoryStore): void {
-  trees.set(scope, store);
-  fetchedAt.set(scope, Date.now());
-  writeStored(scope, store);
+export function rememberMemoryBook(scope: MemoryScope, store: MemoryStore, projectId?: string | null): void {
+  const key = bookKey(scope, projectId);
+  trees.set(key, store);
+  fetchedAt.set(key, Date.now());
+  writeStored(scope, store, projectId);
 }
 
 export function cachedText(blob: string): string | null {
@@ -115,8 +124,12 @@ export function rememberText(blob: string, text: string): void {
   }
 }
 
-export function primeMemoryBook(scope: MemoryScope, headers: Record<string, string>): void {
-  void loadMemoryBook(scope, headers, null).catch(() => {
+export function primeMemoryBook(
+  scope: MemoryScope,
+  headers: Record<string, string>,
+  projectId?: string | null,
+): void {
+  void loadMemoryBook(scope, headers, null, projectId).catch(() => {
     /* The page surfaces the error when it joins this request. */
   });
 }
@@ -129,38 +142,45 @@ export function loadMemoryBook(
   scope: MemoryScope,
   headers: Record<string, string>,
   open: string | null,
+  projectId?: string | null,
 ): Promise<MemoryStore> {
-  const pending = inflight.get(scope);
+  const key = bookKey(scope, projectId);
+  const pending = inflight.get(key);
   if (pending) {
     return pending;
   }
-  const cached = trees.get(scope);
-  if (cached && Date.now() - (fetchedAt.get(scope) ?? 0) < FRESH_MS) {
+  const cached = trees.get(key);
+  if (cached && Date.now() - (fetchedAt.get(key) ?? 0) < FRESH_MS) {
     return Promise.resolve(cached);
   }
-  const promise = fetchTree(scope, headers, open, cached ?? readStored(scope))
+  const promise = fetchTree(scope, headers, open, cached ?? readStored(scope, projectId), projectId)
     .then((store) => {
-      rememberMemoryBook(scope, store);
+      rememberMemoryBook(scope, store, projectId);
       return store;
     })
     .finally(() => {
-      inflight.delete(scope);
+      inflight.delete(key);
     });
-  inflight.set(scope, promise);
+  inflight.set(key, promise);
   return promise;
 }
 
-export function loadBlob(scope: MemoryScope, sha: string, headers: Record<string, string>): Promise<string> {
+export function loadBlob(
+  scope: MemoryScope,
+  sha: string,
+  headers: Record<string, string>,
+  projectId?: string | null,
+): Promise<string> {
   const known = texts.get(sha);
   if (known !== undefined) {
     return Promise.resolve(known);
   }
-  const key = `${scope}:${sha}`;
+  const key = `${bookKey(scope, projectId)}:${sha}`;
   const pending = blobsInflight.get(key);
   if (pending) {
     return pending;
   }
-  const promise = fetch(scopedPath(`/api/memories/blob/${sha}`, scope), { headers })
+  const promise = fetch(scopedPath(`/api/memories/blob/${sha}`, scope, projectId), { headers })
     .then(async (response) => {
       if (!response.ok) {
         throw new Error(`${response.status} ${response.statusText}`);
@@ -182,6 +202,7 @@ export function prefetchBlobs(
   store: MemoryStore,
   openPath: string | null,
   headers: Record<string, string>,
+  projectId?: string | null,
 ): () => void {
   let files = store.files;
   if (files.length > PREFETCH_ALL_LIMIT) {
@@ -192,7 +213,7 @@ export function prefetchBlobs(
   let cancelled = false;
   const worker = async (): Promise<void> => {
     for (let sha = queue.shift(); sha !== undefined && !cancelled; sha = queue.shift()) {
-      await loadBlob(scope, sha, headers).catch(() => undefined);
+      await loadBlob(scope, sha, headers, projectId).catch(() => undefined);
     }
   };
   const start = (): void => {
@@ -240,8 +261,9 @@ export function storeFromTree(tree: MemoryTree, previous: MemoryStore | null): M
 export async function loadMemoryLog(
   scope: MemoryScope,
   headers: Record<string, string>,
+  projectId?: string | null,
 ): Promise<MemoryCommit[]> {
-  const response = await fetch(scopedPath("/api/memories/log", scope), { headers });
+  const response = await fetch(scopedPath("/api/memories/log", scope, projectId), { headers });
   if (!response.ok) {
     throw new Error(`${response.status} ${response.statusText}`);
   }
@@ -253,10 +275,13 @@ export async function loadMemoryBlame(
   scope: MemoryScope,
   path: string,
   headers: Record<string, string>,
+  projectId?: string | null,
 ): Promise<BlameEntry[]> {
   const params = new URLSearchParams();
   if (scope === "personal") {
     params.set("scope", "personal");
+  } else if (projectId) {
+    params.set("project", projectId);
   }
   params.set("path", path);
   const response = await fetch(`/api/memories/blame?${params}`, { headers });
@@ -272,10 +297,13 @@ async function fetchTree(
   headers: Record<string, string>,
   open: string | null,
   known: MemoryStore | null,
+  projectId?: string | null,
 ): Promise<MemoryStore> {
   const params = new URLSearchParams();
   if (scope === "personal") {
     params.set("scope", "personal");
+  } else if (projectId) {
+    params.set("project", projectId);
   }
   if (open) {
     params.set("open", open);
@@ -307,6 +335,17 @@ export class LoadError extends Error {
   }
 }
 
-function scopedPath(path: string, scope: MemoryScope): string {
-  return scope === "personal" ? `${path}?scope=personal` : path;
+export function memoryQuery(scope: MemoryScope, projectId?: string | null): string {
+  const params = new URLSearchParams();
+  if (scope === "personal") {
+    params.set("scope", "personal");
+  } else if (projectId) {
+    params.set("project", projectId);
+  }
+  const text = params.toString();
+  return text ? `?${text}` : "";
+}
+
+function scopedPath(path: string, scope: MemoryScope, projectId?: string | null): string {
+  return `${path}${memoryQuery(scope, projectId)}`;
 }

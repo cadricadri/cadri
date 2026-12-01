@@ -885,6 +885,29 @@ fn get_with(uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
     request(Method::GET, uri, headers, None)
 }
 
+fn with_project(path: &str, project_id: &str) -> String {
+    if path.contains('?') {
+        format!("{path}&project={project_id}")
+    } else {
+        format!("{path}?project={project_id}")
+    }
+}
+
+async fn create_team_project(app: &Router, headers: &[(&str, &str)]) -> String {
+    let (status, _, body) = send(
+        app,
+        request(
+            Method::POST,
+            "/api/projects",
+            headers,
+            Some(json!({"name": "demo", "visibility": "team"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["project_id"].as_str().expect("project_id").to_string()
+}
+
 fn bearer(token: &str) -> String {
     format!("Bearer {token}")
 }
@@ -2889,8 +2912,17 @@ async fn workos_token_isolates_team_and_personal_books() {
     let ada_h = [("authorization", ada.as_str())];
     let sam_h = [("authorization", sam.as_str())];
     let other_h = [("authorization", ada_other.as_str())];
+    let project = create_team_project(&app, &ada_h).await;
+    let project_other = create_team_project(&app, &other_h).await;
 
     let (status, _, body) = send(&app, get_with("/api/memories", &ada_h)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "project_required");
+    let (status, _, body) = send(
+        &app,
+        get_with(&with_project("/api/memories", &project), &ada_h),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["files"].as_array().unwrap().len(), 0);
 
@@ -2900,11 +2932,23 @@ async fn workos_token_isolates_team_and_personal_books() {
     });
     let (status, _, saved) = send(
         &app,
-        request(Method::POST, "/api/memories/commits", &ada_h, Some(team)),
+        request(
+            Method::POST,
+            &with_project("/api/memories/commits", &project),
+            &ada_h,
+            Some(team),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
-    let (_, _, blamed) = send(&app, get_with("/api/memories/blame?path=team.md", &ada_h)).await;
+    let (_, _, blamed) = send(
+        &app,
+        get_with(
+            &with_project("/api/memories/blame?path=team.md", &project),
+            &ada_h,
+        ),
+    )
+    .await;
     assert_eq!(blamed["blame"][0]["author"]["user_id"], "user_ada");
 
     let personal = json!({
@@ -2929,13 +2973,21 @@ async fn workos_token_isolates_team_and_personal_books() {
         .unwrap()
         .to_string();
 
-    let (_, _, sam_team) = send(&app, get_with("/api/memories", &sam_h)).await;
+    let (_, _, sam_team) = send(
+        &app,
+        get_with(&with_project("/api/memories", &project), &sam_h),
+    )
+    .await;
     assert_eq!(sam_team["files"][0]["content"], "shared\n");
     let (_, _, sam_personal) = send(&app, get_with("/api/memories?scope=personal", &sam_h)).await;
     assert_eq!(sam_personal["files"].as_array().unwrap().len(), 0);
     let (_, _, ada_personal) = send(&app, get_with("/api/memories?scope=personal", &ada_h)).await;
     assert_eq!(ada_personal["files"][0]["content"], "private\n");
-    let (_, _, other_team) = send(&app, get_with("/api/memories", &other_h)).await;
+    let (_, _, other_team) = send(
+        &app,
+        get_with(&with_project("/api/memories", &project_other), &other_h),
+    )
+    .await;
     assert_eq!(other_team["files"].as_array().unwrap().len(), 0);
     let (_, _, other_personal) =
         send(&app, get_with("/api/memories?scope=personal", &other_h)).await;
@@ -2943,34 +2995,34 @@ async fn workos_token_isolates_team_and_personal_books() {
 
     let (_, _, ada_tree) = send(&app, get_with("/api/memories/tree?scope=personal", &ada_h)).await;
     let private_blob = ada_tree["files"][0]["blob"].as_str().unwrap().to_string();
-    let (_, _, team_tree) = send(&app, get_with("/api/memories/tree", &ada_h)).await;
-    let shared_blob = team_tree["files"][0]["blob"].as_str().unwrap().to_string();
-    let blob_path = |sha: &str, scope: &str| format!("/api/memories/blob/{sha}?scope={scope}");
-    let (status, bytes) = send_raw(
+    let (_, _, team_tree) = send(
         &app,
-        get_with(&blob_path(&private_blob, "personal"), &ada_h),
+        get_with(&with_project("/api/memories/tree", &project), &ada_h),
     )
     .await;
+    let shared_blob = team_tree["files"][0]["blob"].as_str().unwrap().to_string();
+    let personal_blob = |sha: &str| format!("/api/memories/blob/{sha}?scope=personal");
+    let team_blob =
+        |sha: &str| with_project(&format!("/api/memories/blob/{sha}?scope=team"), &project);
+    let other_team_blob = |sha: &str| {
+        with_project(
+            &format!("/api/memories/blob/{sha}?scope=team"),
+            &project_other,
+        )
+    };
+    let (status, bytes) = send_raw(&app, get_with(&personal_blob(&private_blob), &ada_h)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(bytes, b"private\n");
-    let (status, _, _) = send(
-        &app,
-        get_with(&blob_path(&private_blob, "personal"), &sam_h),
-    )
-    .await;
+    let (status, _, _) = send(&app, get_with(&personal_blob(&private_blob), &sam_h)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _, _) = send(&app, get_with(&blob_path(&private_blob, "team"), &sam_h)).await;
+    let (status, _, _) = send(&app, get_with(&team_blob(&private_blob), &sam_h)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, bytes) = send_raw(&app, get_with(&blob_path(&shared_blob, "team"), &sam_h)).await;
+    let (status, bytes) = send_raw(&app, get_with(&team_blob(&shared_blob), &sam_h)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(bytes, b"shared\n");
-    let (status, _, _) = send(&app, get_with(&blob_path(&shared_blob, "team"), &other_h)).await;
+    let (status, _, _) = send(&app, get_with(&other_team_blob(&shared_blob), &other_h)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _, _) = send(
-        &app,
-        get_with(&blob_path(&shared_blob, "personal"), &other_h),
-    )
-    .await;
+    let (status, _, _) = send(&app, get_with(&personal_blob(&shared_blob), &other_h)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let (status, _, rejected) = send(
@@ -3017,11 +3069,21 @@ async fn workos_token_isolates_team_and_personal_books() {
         .any(|window| window == ada_commit.as_bytes()));
     let (status, other_bytes) = send_raw(
         &app,
-        get_with("/git/team.git/info/refs?service=git-upload-pack", &other_h),
+        get_with(
+            &with_project(
+                "/git/team.git/info/refs?service=git-upload-pack",
+                &project_other,
+            ),
+            &other_h,
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (_, _, team_log) = send(&app, get_with("/api/memories/log", &sam_h)).await;
+    let (_, _, team_log) = send(
+        &app,
+        get_with(&with_project("/api/memories/log", &project), &sam_h),
+    )
+    .await;
     let team_commit = team_log["commits"][0]["id"].as_str().unwrap();
     assert!(!other_bytes
         .windows(team_commit.len())

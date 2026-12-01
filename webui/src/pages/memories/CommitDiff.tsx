@@ -3,7 +3,7 @@ import { Link, useParams, useSearchParams } from "react-router";
 import { Page } from "../../page";
 import { useSession } from "../../session";
 import { sessionLink, shortId } from "../sessions/types";
-import { memoryScopeFromParam, type MemoryScope } from "./books";
+import { memoryQuery, memoryScopeFromParam, type MemoryScope } from "./books";
 import { AuthorMark } from "./AuthorMark";
 import { diffLines, diffStats, type DiffLine } from "./diff";
 import type { CommitDetail, FileChange } from "./types";
@@ -15,13 +15,14 @@ export default function CommitDiff() {
   const { id = "" } = useParams();
   const [params] = useSearchParams();
   const scope: MemoryScope = memoryScopeFromParam(params.get("scope"));
+  const projectId = scope === "team" ? params.get("project") : null;
   const [detail, setDetail] = useState<CommitDetail | null>(null);
   const [status, setStatus] = useState("Loading…");
   const request = useRef(0);
 
   const load = useCallback(async () => {
     const call = ++request.current;
-    const query = scope === "personal" ? "?scope=personal" : "";
+    const query = memoryQuery(scope, projectId);
     try {
       const response = await fetch(`/api/memories/commits/${encodeURIComponent(id)}${query}`, { headers: session.headers() });
       if (call !== request.current) {
@@ -47,7 +48,7 @@ export default function CommitDiff() {
       }
       setStatus(error instanceof Error ? `Could not load the commit: ${error.message}` : "Could not load the commit.");
     }
-  }, [id, scope, session]);
+  }, [id, scope, projectId, session]);
 
   useEffect(() => {
     setDetail(null);
@@ -55,7 +56,13 @@ export default function CommitDiff() {
     void load();
   }, [load]);
 
-  const historyLink = scope === "personal" ? "/?scope=personal&view=committed" : "/?view=committed";
+  const historyParams = new URLSearchParams({ view: "committed" });
+  if (scope === "personal") {
+    historyParams.set("scope", "personal");
+  } else if (projectId) {
+    historyParams.set("project", projectId);
+  }
+  const historyLink = `/?${historyParams}`;
 
   return (
     <Page

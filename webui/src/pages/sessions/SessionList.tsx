@@ -3,11 +3,21 @@ import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
 import { sessionUserLabel } from "../../funNames";
 import { reportContentReady } from "../../telemetry";
 import { UserName } from "./UserName";
+import { ProjectName } from "./ProjectName";
 import { Page } from "../../page";
 import { useSession } from "../../session";
 import { loadMemoryLog } from "../memories/books";
 import { ActivityChart } from "./ActivityChart";
-import { applyFilters, distinct, matchesFacets, readFilters, withFilters, type Filters } from "./filters";
+import { loadProjects, type Project } from "../../projects";
+import {
+  applyFilters,
+  distinct,
+  matchesFacets,
+  readFilters,
+  UNASSIGNED_PROJECT,
+  withFilters,
+  type Filters,
+} from "./filters";
 import { SessionFilters } from "./FilterBar";
 import { HarnessBadge } from "./HarnessLogo";
 import {
@@ -31,6 +41,7 @@ export default function SessionList() {
   const [status, setStatus] = useState("Loading…");
   const [phase, setPhase] = useState<"loading" | "done">("loading");
   const [rows, setRows] = useState<SessionRow[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
   const [commits, setCommits] = useState<Array<{ at: string; book: MemoryBook }>>([]);
   const [commitsReady, setCommitsReady] = useState(false);
   const request = useRef(0);
@@ -77,6 +88,7 @@ export default function SessionList() {
       }
       const sessions = (await response.json()) as SessionRow[];
       setRows(sessions);
+      setProjects(await loadProjects(session.headers()));
       setStatus(sessions.length === 0 ? "Seeding sessions from your agents…" : "");
       setPhase("done");
     } catch (error) {
@@ -199,6 +211,10 @@ export default function SessionList() {
             users={distinct(rows, (row) => row.user_id).sort((left, right) =>
               userLabel(left).localeCompare(userLabel(right)),
             )}
+            projects={[
+              ...projects.map((project) => ({ value: project.project_id, label: project.name })),
+              { value: UNASSIGNED_PROJECT, label: "Unassigned" },
+            ]}
             userLabel={userLabel}
             onChange={change}
           />
@@ -219,6 +235,7 @@ export default function SessionList() {
                     <th>Session ID</th>
                     <th className="session-harness">Agent Harness</th>
                     <th>User</th>
+                    <th>Project</th>
                     <th>Session Prompt</th>
                     <SortHeader label="Activity" column="activity" sort={sort} onSort={toggleSort} />
                     <SortHeader label="Memories Generated" column="memories" sort={sort} onSort={toggleSort} />
@@ -255,6 +272,26 @@ export default function SessionList() {
                             }}
                           >
                             <UserName userId={row.user_id} />
+                          </button>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                      <td className="session-user">
+                        {row.project_id ? (
+                          <button
+                            type="button"
+                            className="user-pick"
+                            aria-label={`Show sessions for ${projectName(projects, row.project_id)}`}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              change({ project: row.project_id ?? null });
+                            }}
+                          >
+                            <ProjectName
+                              projectId={row.project_id}
+                              name={projectName(projects, row.project_id)}
+                            />
                           </button>
                         ) : (
                           "—"
@@ -386,6 +423,10 @@ function ActivityBar({ row }: { row: SessionRow }) {
 
 function memoryCount(count: number): string {
   return `${count} ${count === 1 ? "memory" : "memories"}`;
+}
+
+function projectName(projects: Project[], projectId: string): string {
+  return projects.find((project) => project.project_id === projectId)?.name ?? projectId;
 }
 
 function MemoryLinks({ commits }: { commits: LinkedCommit[] }) {

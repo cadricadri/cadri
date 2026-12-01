@@ -92,6 +92,28 @@ fn post_json(path: &str, body: &Value, headers: &[(&str, &str)]) -> Request<Body
     builder.body(Body::from(body.to_string())).unwrap()
 }
 
+async fn create_team_project(app: &Router, headers: &[(&str, &str)]) -> String {
+    let (status, _, body) = send(
+        app,
+        post_json(
+            "/api/projects",
+            &json!({"name": "demo", "visibility": "team"}),
+            headers,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["project_id"].as_str().expect("project_id").to_string()
+}
+
+fn with_project(path: &str, project_id: &str) -> String {
+    if path.contains('?') {
+        format!("{path}&project={project_id}")
+    } else {
+        format!("{path}?project={project_id}")
+    }
+}
+
 fn post_session(session_id: &str, content: &str, headers: &[(&str, &str)]) -> Request<Body> {
     let mut builder = Request::builder()
         .method(Method::POST)
@@ -537,11 +559,214 @@ async fn extra_routes_are_merged_without_auth() {
 }
 
 #[tokio::test]
+async fn team_memory_requires_a_project() {
+    let app = app(Arc::new(OrgHeaderAuth));
+    let a = [("x-test-org", "org-a"), ("x-test-user", "ada")];
+    let (status, _, body) = send(&app, get_request("/api/memories", &a)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "project_required");
+    let (status, _, body) = send(&app, get_request("/api/memories/tree", &a)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "project_required");
+}
+
+#[tokio::test]
+async fn sessions_follow_project_visibility() {
+    let app = app(Arc::new(OrgHeaderAuth));
+    let ada = [("x-test-org", "org-a"), ("x-test-user", "ada")];
+    let sam = [("x-test-org", "org-a"), ("x-test-user", "sam")];
+    let team = create_team_project(&app, &ada).await;
+    let (status, _, private) = send(
+        &app,
+        post_json(
+            "/api/projects",
+            &json!({"name": "secret", "visibility": "private"}),
+            &ada,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{private}");
+    let private_id = private["project_id"].as_str().unwrap();
+
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            "/api/sessions",
+            &json!({
+                "session_id": "sess-team",
+                "content": "team work",
+                "project_id": team,
+            }),
+            &ada,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            "/api/sessions",
+            &json!({
+                "session_id": "sess-private",
+                "content": "private work",
+                "project_id": private_id,
+            }),
+            &ada,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            "/api/sessions",
+            &json!({
+                "session_id": "sess-unbound",
+                "content": "no project yet",
+            }),
+            &ada,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let ids = |body: &Value| -> Vec<String> {
+        body.as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["session_id"].as_str().map(str::to_string))
+            .collect()
+    };
+
+    let (_, _, ada_list) = send(&app, get_request("/api/sessions", &ada)).await;
+    let ada_ids = ids(&ada_list);
+    assert!(ada_ids.contains(&"sess-team".into()), "{ada_list}");
+    assert!(ada_ids.contains(&"sess-private".into()), "{ada_list}");
+    assert!(ada_ids.contains(&"sess-unbound".into()), "{ada_list}");
+
+    let (_, _, sam_list) = send(&app, get_request("/api/sessions", &sam)).await;
+    let sam_ids = ids(&sam_list);
+    assert!(sam_ids.contains(&"sess-team".into()), "{sam_list}");
+    assert!(
+        !sam_ids.contains(&"sess-private".into()),
+        "sam saw private project session: {sam_list}"
+    );
+    assert!(
+        !sam_ids.contains(&"sess-unbound".into()),
+        "sam saw unbound session owned by ada: {sam_list}"
+    );
+
+    let (status, _, _) = send(&app, get_request("/api/sessions/sess-team", &sam)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = send(&app, get_request("/api/sessions/sess-private", &sam)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _, body) = send(&app, get_request("/api/sessions/sess-unbound", &sam)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Inviting sam onto the private project reveals that session.
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            &format!("/api/projects/{private_id}/members"),
+            &json!({"user_id": "sam", "role": "member"}),
+            &ada,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, sam_list) = send(&app, get_request("/api/sessions", &sam)).await;
+    let sam_ids = ids(&sam_list);
+    assert!(sam_ids.contains(&"sess-private".into()), "{sam_list}");
+    let (status, _, _) = send(&app, get_request("/api/sessions/sess-private", &sam)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn private_project_team_book_is_hidden_from_non_members() {
+    let app = app(Arc::new(OrgHeaderAuth));
+    let owner = [("x-test-org", "org-a"), ("x-test-user", "ada")];
+    let other = [("x-test-org", "org-a"), ("x-test-user", "sam")];
+    let (status, _, created) = send(
+        &app,
+        post_json(
+            "/api/projects",
+            &json!({"name": "secret", "visibility": "private"}),
+            &owner,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let project = created["project_id"].as_str().unwrap();
+    let path = with_project("/api/memories/commits", project);
+    let (status, _, saved) = send(
+        &app,
+        post_json(
+            &path,
+            &json!({
+                "message": "private note",
+                "changes": [{ "op": "write", "path": "secret.md", "content": "nope" }]
+            }),
+            &owner,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, _, body) = send(
+        &app,
+        get_request(&with_project("/api/memories", project), &other),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "project_forbidden");
+    let (status, _, body) = send(
+        &app,
+        get_request(&with_project("/api/memories", project), &owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["files"][0]["path"], "secret.md");
+}
+
+#[tokio::test]
+async fn team_visibility_project_book_is_shared_in_the_org() {
+    let app = app(Arc::new(OrgHeaderAuth));
+    let ada = [("x-test-org", "org-a"), ("x-test-user", "ada")];
+    let sam = [("x-test-org", "org-a"), ("x-test-user", "sam")];
+    let project = create_team_project(&app, &ada).await;
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            &with_project("/api/memories/commits", &project),
+            &json!({
+                "message": "shared",
+                "changes": [{ "op": "write", "path": "README.md", "content": "hi" }]
+            }),
+            &ada,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = send(
+        &app,
+        get_request(&with_project("/api/memories", &project), &sam),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["files"][0]["content"], "hi");
+}
+
+#[tokio::test]
 async fn memories_start_empty_and_stay_inside_the_org() {
     let app = app(Arc::new(OrgHeaderAuth));
     let a = [("x-test-org", "org-a"), ("x-test-user", "ada")];
     let b = [("x-test-org", "org-b"), ("x-test-user", "ada")];
-    let (status, _, body) = send(&app, get_request("/api/memories", &a)).await;
+    let project_a = create_team_project(&app, &a).await;
+    let project_b = create_team_project(&app, &b).await;
+    let (status, _, body) = send(
+        &app,
+        get_request(&with_project("/api/memories", &project_a), &a),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["files"].as_array().unwrap().len(), 0);
     assert_eq!(body["commits"].as_array().unwrap().len(), 0);
@@ -549,7 +774,7 @@ async fn memories_start_empty_and_stay_inside_the_org() {
     let (status, _, saved) = send(
         &app,
         post_json(
-            "/api/memories/commits",
+            &with_project("/api/memories/commits", &project_a),
             &json!({
                 "message": "Add a note",
                 "changes": [{ "op": "write", "path": "README.md", "content": "hello" }]
@@ -562,21 +787,40 @@ async fn memories_start_empty_and_stay_inside_the_org() {
     assert_eq!(saved["files"][0]["path"], "README.md");
     assert_eq!(saved["files"][0]["content"], "hello");
     assert!(saved["commits"].as_array().unwrap().is_empty());
-    let (_, _, blamed) = send(&app, get_request("/api/memories/blame?path=README.md", &a)).await;
-    let (_, _, log) = send(&app, get_request("/api/memories/log", &a)).await;
+    let (_, _, blamed) = send(
+        &app,
+        get_request(
+            &with_project("/api/memories/blame?path=README.md", &project_a),
+            &a,
+        ),
+    )
+    .await;
+    let (_, _, log) = send(
+        &app,
+        get_request(&with_project("/api/memories/log", &project_a), &a),
+    )
+    .await;
     assert_eq!(blamed["blame"][0]["author"]["user_id"], "ada");
     assert_eq!(log["commits"][0]["message"], "Add a note");
     assert_eq!(blamed["blame"][0]["commit_id"], log["commits"][0]["id"]);
 
-    let (_, _, again) = send(&app, get_request("/api/memories/log", &a)).await;
+    let (_, _, again) = send(
+        &app,
+        get_request(&with_project("/api/memories/log", &project_a), &a),
+    )
+    .await;
     assert_eq!(again["commits"][0]["message"], "Add a note");
-    let (_, _, other) = send(&app, get_request("/api/memories", &b)).await;
+    let (_, _, other) = send(
+        &app,
+        get_request(&with_project("/api/memories", &project_b), &b),
+    )
+    .await;
     assert_eq!(other["files"].as_array().unwrap().len(), 0);
 
     let (status, _, rejected) = send(
         &app,
         post_json(
-            "/api/memories/commits",
+            &with_project("/api/memories/commits", &project_a),
             &json!({
                 "message": "escape",
                 "changes": [{ "op": "write", "path": "../secret", "content": "x" }]
@@ -587,11 +831,19 @@ async fn memories_start_empty_and_stay_inside_the_org() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(rejected["error"], "invalid memory path");
-    let (_, _, kept) = send(&app, get_request("/api/memories", &a)).await;
+    let (_, _, kept) = send(
+        &app,
+        get_request(&with_project("/api/memories", &project_a), &a),
+    )
+    .await;
     assert_eq!(kept["files"][0]["content"], "hello");
 }
 
-async fn commit_files(app: &Router, query: &str, files: &[(&str, &str)]) -> Value {
+async fn commit_files(app: &Router, project_id: &str, files: &[(&str, &str)]) -> Value {
+    commit_files_query(app, &format!("?project={project_id}"), files).await
+}
+
+async fn commit_files_query(app: &Router, query: &str, files: &[(&str, &str)]) -> Value {
     let changes: Vec<Value> = files
         .iter()
         .map(|(path, content)| json!({ "op": "write", "path": path, "content": content }))
@@ -612,7 +864,12 @@ async fn commit_files(app: &Router, query: &str, files: &[(&str, &str)]) -> Valu
 #[tokio::test]
 async fn the_tree_lists_blob_ids_and_opens_one_file() {
     let app = app(Arc::new(NoAuth));
-    let (status, headers, empty) = send(&app, get_request("/api/memories/tree", &[])).await;
+    let project = create_team_project(&app, &[]).await;
+    let (status, headers, empty) = send(
+        &app,
+        get_request(&with_project("/api/memories/tree", &project), &[]),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(empty["tip"], Value::Null);
     assert!(empty.get("open").is_none());
@@ -620,7 +877,7 @@ async fn the_tree_lists_blob_ids_and_opens_one_file() {
 
     commit_files(
         &app,
-        "",
+        &project,
         &[
             ("b.md", "bee\n"),
             ("README.md", "# hi\n"),
@@ -628,7 +885,11 @@ async fn the_tree_lists_blob_ids_and_opens_one_file() {
         ],
     )
     .await;
-    let (_, headers, tree) = send(&app, get_request("/api/memories/tree", &[])).await;
+    let (_, headers, tree) = send(
+        &app,
+        get_request(&with_project("/api/memories/tree", &project), &[]),
+    )
+    .await;
     let paths: Vec<&str> = tree["files"]
         .as_array()
         .unwrap()
@@ -645,34 +906,57 @@ async fn the_tree_lists_blob_ids_and_opens_one_file() {
     assert_eq!(headers[header::ETAG], format!("\"{tip}\"").as_str());
     assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
 
-    let (_, _, other) = send(&app, get_request("/api/memories/tree?open=b.md", &[])).await;
+    let (_, _, other) = send(
+        &app,
+        get_request(&with_project("/api/memories/tree?open=b.md", &project), &[]),
+    )
+    .await;
     assert_eq!(other["open"]["path"], "b.md");
     assert_eq!(other["open"]["content"], "bee\n");
-    let (_, _, missing) = send(&app, get_request("/api/memories/tree?open=nope.md", &[])).await;
+    let (_, _, missing) = send(
+        &app,
+        get_request(
+            &with_project("/api/memories/tree?open=nope.md", &project),
+            &[],
+        ),
+    )
+    .await;
     assert_eq!(missing["open"]["path"], "README.md");
 }
 
 #[tokio::test]
 async fn the_tree_without_a_readme_opens_the_first_file() {
     let app = app(Arc::new(NoAuth));
-    commit_files(&app, "", &[("z.md", "zed\n"), ("m.md", "em\n")]).await;
-    let (_, _, tree) = send(&app, get_request("/api/memories/tree", &[])).await;
+    let project = create_team_project(&app, &[]).await;
+    commit_files(&app, &project, &[("z.md", "zed\n"), ("m.md", "em\n")]).await;
+    let (_, _, tree) = send(
+        &app,
+        get_request(&with_project("/api/memories/tree", &project), &[]),
+    )
+    .await;
     assert_eq!(tree["open"]["path"], "m.md");
 }
 
 #[tokio::test]
 async fn the_tree_and_tip_answer_304_for_a_matching_etag() {
     let app = app(Arc::new(NoAuth));
-    commit_files(&app, "", &[("a.md", "a\n")]).await;
-    for path in ["/api/memories/tree", "/api/memories/tip"] {
-        let (_, headers, _) = send(&app, get_request(path, &[])).await;
+    let project = create_team_project(&app, &[]).await;
+    commit_files(&app, &project, &[("a.md", "a\n")]).await;
+    for path in [
+        with_project("/api/memories/tree", &project),
+        with_project("/api/memories/tip", &project),
+    ] {
+        let (_, headers, _) = send(&app, get_request(&path, &[])).await;
         let etag = headers[header::ETAG].to_str().unwrap().to_string();
-        let (status, headers, body) =
-            send(&app, get_request(path, &[("if-none-match", etag.as_str())])).await;
+        let (status, headers, body) = send(
+            &app,
+            get_request(&path, &[("if-none-match", etag.as_str())]),
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_MODIFIED, "{path}");
         assert_eq!(body, Value::Null);
         assert_eq!(headers[header::ETAG].to_str().unwrap(), etag);
-        let (status, _, _) = send(&app, get_request(path, &[("if-none-match", "\"old\"")])).await;
+        let (status, _, _) = send(&app, get_request(&path, &[("if-none-match", "\"old\"")])).await;
         assert_eq!(status, StatusCode::OK, "{path}");
     }
 }
@@ -680,13 +964,21 @@ async fn the_tree_and_tip_answer_304_for_a_matching_etag() {
 #[tokio::test]
 async fn a_blob_returns_exact_text_and_is_cacheable_forever() {
     let app = app(Arc::new(NoAuth));
+    let project = create_team_project(&app, &[]).await;
     let text = "line one\n\n  caf\u{e9} \u{1f600}\nno newline";
-    commit_files(&app, "", &[("a.md", text)]).await;
-    let (_, _, tree) = send(&app, get_request("/api/memories/tree", &[])).await;
+    commit_files(&app, &project, &[("a.md", text)]).await;
+    let (_, _, tree) = send(
+        &app,
+        get_request(&with_project("/api/memories/tree", &project), &[]),
+    )
+    .await;
     let sha = tree["files"][0]["blob"].as_str().unwrap();
     let response = app
         .clone()
-        .oneshot(get_request(&format!("/api/memories/blob/{sha}"), &[]))
+        .oneshot(get_request(
+            &with_project(&format!("/api/memories/blob/{sha}"), &project),
+            &[],
+        ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -708,29 +1000,56 @@ async fn a_blob_outside_this_book_or_malformed_is_rejected() {
     let app = app(Arc::new(OrgHeaderAuth));
     let a = [("x-test-org", "org-a"), ("x-test-user", "ada")];
     let b = [("x-test-org", "org-b"), ("x-test-user", "ada")];
-    commit_files_as(&app, &a, &[("a.md", "only in a\n")]).await;
-    let (_, _, tree) = send(&app, get_request("/api/memories/tree", &a)).await;
+    let project = create_team_project(&app, &a).await;
+    commit_files_as(&app, &a, &project, &[("a.md", "only in a\n")]).await;
+    let (_, _, tree) = send(
+        &app,
+        get_request(&with_project("/api/memories/tree", &project), &a),
+    )
+    .await;
     let sha = tree["files"][0]["blob"].as_str().unwrap().to_string();
-    let path = format!("/api/memories/blob/{sha}");
+    let path = with_project(&format!("/api/memories/blob/{sha}"), &project);
     let (status, _) = send_text(&app, get_request(&path, &a)).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _, _) = send(&app, get_request(&path, &b)).await;
+    let project_b = create_team_project(&app, &b).await;
+    let (status, _, _) = send(
+        &app,
+        get_request(
+            &with_project(&format!("/api/memories/blob/{sha}"), &project_b),
+            &b,
+        ),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let absent = "0".repeat(40);
     let (status, _, _) = send(
         &app,
-        get_request(&format!("/api/memories/blob/{absent}"), &a),
+        get_request(
+            &with_project(&format!("/api/memories/blob/{absent}"), &project),
+            &a,
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     for bad in ["abc", &sha.to_uppercase(), &format!("{}g", &sha[..39])] {
-        let (status, _, _) =
-            send(&app, get_request(&format!("/api/memories/blob/{bad}"), &a)).await;
+        let (status, _, _) = send(
+            &app,
+            get_request(
+                &with_project(&format!("/api/memories/blob/{bad}"), &project),
+                &a,
+            ),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
     }
 }
 
-async fn commit_files_as(app: &Router, headers: &[(&str, &str)], files: &[(&str, &str)]) {
+async fn commit_files_as(
+    app: &Router,
+    headers: &[(&str, &str)],
+    project_id: &str,
+    files: &[(&str, &str)],
+) {
     let changes: Vec<Value> = files
         .iter()
         .map(|(path, content)| json!({ "op": "write", "path": path, "content": content }))
@@ -738,7 +1057,7 @@ async fn commit_files_as(app: &Router, headers: &[(&str, &str)], files: &[(&str,
     let (status, _, body) = send(
         app,
         post_json(
-            "/api/memories/commits",
+            &with_project("/api/memories/commits", project_id),
             &json!({ "message": "write", "changes": changes }),
             headers,
         ),
@@ -750,25 +1069,43 @@ async fn commit_files_as(app: &Router, headers: &[(&str, &str)], files: &[(&str,
 #[tokio::test]
 async fn the_tip_changes_after_a_commit_and_a_tree_view_commit_returns_the_tree() {
     let app = app(Arc::new(NoAuth));
-    let (_, headers, first) = send(&app, get_request("/api/memories/tip", &[])).await;
+    let project = create_team_project(&app, &[]).await;
+    let (_, headers, first) = send(
+        &app,
+        get_request(&with_project("/api/memories/tip", &project), &[]),
+    )
+    .await;
     assert_eq!(first["tip"], Value::Null);
     assert_eq!(first["seq"], 0);
     assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
 
-    commit_files(&app, "", &[("a.md", "one\n")]).await;
-    let (_, _, second) = send(&app, get_request("/api/memories/tip", &[])).await;
+    commit_files(&app, &project, &[("a.md", "one\n")]).await;
+    let (_, _, second) = send(
+        &app,
+        get_request(&with_project("/api/memories/tip", &project), &[]),
+    )
+    .await;
     let tip = second["tip"].as_str().unwrap().to_string();
 
-    let tree = commit_files(&app, "?view=tree", &[("a.md", "two\n")]).await;
+    let tree = commit_files_query(
+        &app,
+        &format!("?project={project}&view=tree"),
+        &[("a.md", "two\n")],
+    )
+    .await;
     assert!(tree.get("commits").is_none());
     assert_eq!(tree["files"][0]["path"], "a.md");
     assert_eq!(tree["files"][0]["size"], 4);
     assert!(tree.get("open").is_none());
     assert_ne!(tree["tip"].as_str().unwrap(), tip);
-    let (_, _, third) = send(&app, get_request("/api/memories/tip", &[])).await;
+    let (_, _, third) = send(
+        &app,
+        get_request(&with_project("/api/memories/tip", &project), &[]),
+    )
+    .await;
     assert_eq!(third["tip"], tree["tip"]);
 
-    let legacy = commit_files(&app, "", &[("b.md", "x\n")]).await;
+    let legacy = commit_files(&app, &project, &[("b.md", "x\n")]).await;
     assert_eq!(legacy["files"][1]["content"], "x\n");
 }
 
@@ -796,9 +1133,18 @@ async fn personal_memories_are_a_separate_book() {
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["files"][0]["path"], "notes.md");
 
-    let (_, _, team) = send(&app, get_request("/api/memories", &ada)).await;
+    let project = create_team_project(&app, &ada).await;
+    let (_, _, team) = send(
+        &app,
+        get_request(&with_project("/api/memories", &project), &ada),
+    )
+    .await;
     assert_eq!(team["files"].as_array().unwrap().len(), 0);
-    let (_, _, team_named) = send(&app, get_request("/api/memories?scope=team", &ada)).await;
+    let (_, _, team_named) = send(
+        &app,
+        get_request(&with_project("/api/memories?scope=team", &project), &ada),
+    )
+    .await;
     assert_eq!(team_named["files"].as_array().unwrap().len(), 0);
 
     let (_, _, sam_book) = send(&app, get_request("/api/memories?scope=personal", &sam)).await;
@@ -967,7 +1313,12 @@ async fn an_agent_edit_is_authored_as_a_robot_over_http() {
     )
     .await;
     assert_eq!(blame["blame"][0]["author"]["kind"], "robot");
-    let (_, _, team) = send(&app, get_request("/api/memories", &ada)).await;
+    let project = create_team_project(&app, &ada).await;
+    let (_, _, team) = send(
+        &app,
+        get_request(&with_project("/api/memories", &project), &ada),
+    )
+    .await;
     assert_eq!(team["files"].as_array().unwrap().len(), 0);
 }
 
@@ -984,13 +1335,15 @@ async fn memory_commits_link_to_the_session_that_wrote_them() {
     assert_eq!(status, StatusCode::OK);
     let (status, _, _) = send(&app, post_session("sess-2", "plain", &ada)).await;
     assert_eq!(status, StatusCode::OK);
+    let project = create_team_project(&app, &ada).await;
+    let team_commits = with_project("/api/memories/commits?view=tree", &project);
 
     let write =
         |content: &str| json!([{ "op": "write", "path": "runbook.md", "content": content }]);
     let (status, _, first) = send(
         &app,
         post_json(
-            "/api/memories/commits?view=tree",
+            &team_commits,
             &json!({ "message": "Add runbook", "changes": write("one\n"), "agent": "claude-code-1", "session_id": "sess-1" }),
             &ada,
         ),
@@ -1000,7 +1353,7 @@ async fn memory_commits_link_to_the_session_that_wrote_them() {
     let (status, _, second) = send(
         &app,
         post_json(
-            "/api/memories/commits?view=tree",
+            &team_commits,
             &json!({ "message": "Tweak runbook", "changes": write("one\ntwo\n"), "session_id": "sess-1" }),
             &ada,
         ),
@@ -1010,7 +1363,7 @@ async fn memory_commits_link_to_the_session_that_wrote_them() {
     let (status, _, bad) = send(
         &app,
         post_json(
-            "/api/memories/commits?view=tree",
+            &team_commits,
             &json!({ "changes": write("x"), "session_id": "no spaces" }),
             &ada,
         ),
@@ -1122,7 +1475,10 @@ async fn memory_commits_link_to_the_session_that_wrote_them() {
     let commit = second["commit"].as_str().unwrap();
     let (status, _, diff) = send(
         &app,
-        get_request(&format!("/api/memories/commits/{commit}"), &ada),
+        get_request(
+            &with_project(&format!("/api/memories/commits/{commit}"), &project),
+            &ada,
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{diff}");
@@ -1136,7 +1492,10 @@ async fn memory_commits_link_to_the_session_that_wrote_them() {
     let first_commit = first["commit"].as_str().unwrap();
     let (_, _, created) = send(
         &app,
-        get_request(&format!("/api/memories/commits/{first_commit}"), &ada),
+        get_request(
+            &with_project(&format!("/api/memories/commits/{first_commit}"), &project),
+            &ada,
+        ),
     )
     .await;
     assert_eq!(created["changes"][0]["before"], Value::Null);
@@ -1197,11 +1556,13 @@ async fn memory_directories_round_trip_and_cannot_match_a_file() {
 #[tokio::test]
 async fn memories_require_the_api_token() {
     let app = app(Arc::new(TokenAuth::new("secret")));
+    let auth = [("authorization", "Bearer secret")];
     let (status, _, _) = send(&app, get_request("/api/memories", &[])).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let project = create_team_project(&app, &auth).await;
     let (status, _, body) = send(
         &app,
-        get_request("/api/memories", &[("authorization", "Bearer secret")]),
+        get_request(&with_project("/api/memories", &project), &auth),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1211,6 +1572,8 @@ async fn memories_require_the_api_token() {
 #[tokio::test(flavor = "multi_thread")]
 async fn git_push_keeps_client_shas_and_rejects_a_bad_tree() {
     let app = app(Arc::new(OrgHeaderAuth));
+    let headers = [("x-test-org", "org-a"), ("x-test-user", "ada")];
+    let project = create_team_project(&app, &headers).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let served = app.clone();
@@ -1222,40 +1585,82 @@ async fn git_push_keeps_client_shas_and_rejects_a_bad_tree() {
     std::fs::create_dir_all(&root).unwrap();
     let repo = root.join("client");
     let config = root.join("gitconfig");
+    let url = format!("http://{addr}/git/team.git");
     std::fs::write(
         &config,
-        "[http]\n\textraHeader = x-test-org: org-a\n\textraHeader = x-test-user: ada\n[user]\n\tname = Ada\n\temail = ada@example.com\n",
+        format!(
+            "[http]\n\textraHeader = x-test-org: org-a\n\textraHeader = x-test-user: ada\n\textraHeader = X-Cadri-Project: {project}\n[user]\n\tname = Ada\n\temail = ada@example.com\n"
+        ),
     )
     .unwrap();
-    let url = format!("http://{addr}/git/team.git");
     assert_ok(client(&repo, &config, &["init", "-b", "main"]));
     commit_file(
         &repo, &config, "note.md", "hello\n", "add note", "human", "ada",
     );
     let sha = rev_parse(&repo, &config, "HEAD");
+    assert_ok(client(&repo, &config, &["ls-remote", &url]));
     assert_ok(client(
         &repo,
         &config,
         &["push", &url, "HEAD:refs/heads/main"],
     ));
-    let headers = [("x-test-org", "org-a"), ("x-test-user", "ada")];
-    let (_, _, body) = send(&app, get_request("/api/memories", &headers)).await;
-    let (_, _, log) = send(&app, get_request("/api/memories/log", &headers)).await;
+    let (_, _, body) = send(
+        &app,
+        get_request(&with_project("/api/memories", &project), &headers),
+    )
+    .await;
+    let (_, _, log) = send(
+        &app,
+        get_request(&with_project("/api/memories/log", &project), &headers),
+    )
+    .await;
     assert_eq!(log["commits"][0]["id"], sha);
     assert_eq!(body["files"][0]["content"], "hello\n");
 
-    let other = root.join("other");
+    // Team git without a project is rejected; a different org's own project is empty.
+    let org_b_missing = root.join("org-b-missing");
     std::fs::write(
-        root.join("org-b"),
+        &org_b_missing,
         "[http]\n\textraHeader = x-test-org: org-b\n\textraHeader = x-test-user: ada\n",
     )
     .unwrap();
-    let listed = client(&root, root.join("org-b").as_path(), &["ls-remote", &url]);
+    let missing = client(&root, &org_b_missing, &["ls-remote", &url]);
+    assert!(
+        !missing.status.success(),
+        "team git without project should fail: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    let org_b = [("x-test-org", "org-b"), ("x-test-user", "ada")];
+    let project_b = create_team_project(&app, &org_b).await;
+    let org_b_config = root.join("org-b");
+    std::fs::write(
+        &org_b_config,
+        format!(
+            "[http]\n\textraHeader = x-test-org: org-b\n\textraHeader = x-test-user: ada\n\textraHeader = X-Cadri-Project: {project_b}\n"
+        ),
+    )
+    .unwrap();
+    let listed = client(&root, &org_b_config, &["ls-remote", &url]);
     assert_ok(listed.clone());
     assert!(
         String::from_utf8_lossy(&listed.stdout).trim().is_empty(),
         "org b saw org a: {}",
         String::from_utf8_lossy(&listed.stderr)
+    );
+    // Borrowing another org's project id must not open their book.
+    let org_b_stolen = root.join("org-b-stolen");
+    std::fs::write(
+        &org_b_stolen,
+        format!(
+            "[http]\n\textraHeader = x-test-org: org-b\n\textraHeader = x-test-user: ada\n\textraHeader = X-Cadri-Project: {project}\n"
+        ),
+    )
+    .unwrap();
+    let stolen = client(&root, &org_b_stolen, &["ls-remote", &url]);
+    assert!(
+        !stolen.status.success(),
+        "org b used org a project id: {}",
+        String::from_utf8_lossy(&stolen.stderr)
     );
 
     let diverged = root.join("diverged");
@@ -1335,10 +1740,7 @@ async fn git_push_keeps_client_shas_and_rejects_a_bad_tree() {
     ));
     let (_, _, store) = send(
         &app,
-        get_request(
-            "/api/memories/log",
-            &[("x-test-org", "org-a"), ("x-test-user", "ada")],
-        ),
+        get_request(&with_project("/api/memories/log", &project), &headers),
     )
     .await;
     let robot = store["commits"]
@@ -1349,7 +1751,7 @@ async fn git_push_keeps_client_shas_and_rejects_a_bad_tree() {
         .unwrap();
     assert_eq!(robot["author"]["kind"], "robot");
     assert_eq!(robot["author"]["id"], "agent-ada");
-    let _ = (other, diverged);
+    let _ = diverged;
     let _ = std::fs::remove_dir_all(&root);
 }
 

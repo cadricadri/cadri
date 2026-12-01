@@ -51,6 +51,7 @@ SHIPPED_SKILLS = (
     "cadri-install",
     "cadri-memory-seed",
     "cadri-memory-join",
+    "cadri-project-link",
 )
 KEEPER = "cadri-memory-keeper"
 KEEPER_DESCRIPTION = (

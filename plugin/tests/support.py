@@ -64,7 +64,8 @@ class BooksTestCase(unittest.TestCase):
         remote.start()
         self.addCleanup(remote.stop)
         write_json(bk.identity_path(BASE), {"org_id": "org1", "user_id": "u1", "email": "me@example.com", "checked_at": time.time()})
-        self.team = bk.Book(BASE, "org1", "u1", "team")
+        self.project_id = "proj_1"
+        self.team = bk.Book(BASE, "org1", "u1", "team", project_id=self.project_id)
         self.personal = bk.Book(BASE, "org1", "u1", "personal")
         for book in (self.team, self.personal):
             bk.ensure_clone(book)

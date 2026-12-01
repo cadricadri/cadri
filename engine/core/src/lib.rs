@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod db;
 pub mod memory;
+pub mod projects;
 pub mod transcript;
 
 mod api;

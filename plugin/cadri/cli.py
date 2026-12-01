@@ -14,7 +14,14 @@ from pathlib import Path
 from . import auth
 from .discover import cursor, detected_harnesses, discover_all
 from .discover.opencode import export_session_json
-from .discover.repos import choose_repo, format_repo_choice, repo_payload, roots_for_sessions
+from .discover.repos import (
+    choose_repo,
+    directory_for_session,
+    format_repo_choice,
+    git_toplevel,
+    repo_payload,
+    roots_for_sessions,
+)
 from .discover.types import SessionRef
 from .hooks import adapters
 from .hooks import run as hook_run
@@ -89,9 +96,38 @@ def cmd_login(args: argparse.Namespace) -> int:
         except webbrowser.Error:
             pass
     print("Waiting for confirmation...", flush=True)
-    auth.update_entry(base, auth.poll_device(base, device))
+    tokens = auth.poll_device(base, device)
+    identity = auth.fetch_identity(base, tokens)
+    auth.save_login(base, tokens, identity)
     auth.save_pending(base, None)
-    print(f"Signed in. Credentials saved to {auth.credentials_path()}")
+    who = ""
+    if identity and identity.get("email"):
+        who = f" as {identity['email']}"
+    elif identity and identity.get("user_id"):
+        who = f" as {identity['user_id']}"
+    print(f"Signed in{who}. Credentials saved to {auth.credentials_path()}")
+    return 0
+
+
+def cmd_account(args: argparse.Namespace) -> int:
+    base = auth.server_url(args.url)
+    if args.account_command == "list":
+        rows = auth.list_accounts(base)
+        if not rows:
+            print(f"No saved accounts for {base}")
+            return 0
+        for row in rows:
+            mark = "*" if row.get("active") else " "
+            label = row.get("email") or row.get("user_id") or "(legacy)"
+            org = f"\t{row['org_id']}" if row.get("org_id") else ""
+            print(f"{mark}\t{label}\t{row.get('user_id') or ''}{org}")
+        return 0
+    try:
+        chosen = auth.use_account(base, args.selector)
+    except auth.AuthFailure as exc:
+        raise CliError(str(exc)) from exc
+    label = chosen.get("email") or chosen.get("user_id")
+    print(f"Active account for {base}: {label}")
     return 0
 
 
@@ -145,6 +181,11 @@ def upload_sessions(base: str, sessions: list[SessionRef], max_bytes: int) -> di
             model = cursor.model_name(Path.home(), ref.thread_id)
             if model:
                 payload["model"] = model
+        from . import projects as project_mod
+
+        hint = directory_for_session(ref)
+        if hint is not None:
+            payload.update(project_mod.context_for_cwd(hint))
         try:
             status, body = post_session(base, payload)
         except (OSError, ValueError) as exc:
@@ -228,7 +269,7 @@ def start_local_engine() -> None:
     raise CliError(f"the engine did not become ready. Log: {log}")
 
 
-def clone_books(url: str | None) -> tuple[str, bool | None]:
+def clone_books(url: str | None, project_id: str | None = None) -> tuple[str, bool | None]:
     """Clone both books.
 
     The bool is true when the team book already has lessons. None means the books
@@ -247,7 +288,7 @@ def clone_books(url: str | None) -> tuple[str, bool | None]:
     error: bk.MemoryFailure | None = None
     try:
         for scope in ("team", "personal"):
-            book = bk.open_book(scope, url)
+            book = bk.open_book(scope, url, project_id=project_id)
             bk.ensure_clone(book)
             paths.append(str(book.path))
             if scope == "team":
@@ -329,7 +370,22 @@ def cmd_init(args: argparse.Namespace) -> int:
     if harnesses:
         update.record_bundle_version()
     print(f"  CLI: {bundles.shim_path()}")
+    from . import projects as project_mod
+
     chosen, in_window, newest = select_seed_sessions(discover_all(), time.time(), SEED_DAYS, SEED_LIMIT)
+    cwd_root = git_toplevel(Path.cwd())
+    project_id = None
+    if cwd_root is not None:
+        matching = project_mod.sessions_matching_root(chosen, cwd_root)
+        if matching:
+            print(
+                f"Limiting upload to {len(matching)} of {len(chosen)} sessions "
+                f"for this project ({cwd_root})."
+            )
+            chosen = matching
+        binding = project_mod.resolve_from_cwd(cwd_root, url=base)
+        if binding and isinstance(binding.get("project_id"), str):
+            project_id = binding["project_id"]
     print(
         f"Uploading {len(chosen)} sessions "
         f"({in_window} in the last {SEED_DAYS} days, {newest} most recent) to {base}…"
@@ -341,7 +397,12 @@ def cmd_init(args: argparse.Namespace) -> int:
     )
     if summary["by_harness"]:
         print("  " + ", ".join(f"{HARNESS_NAMES[k]} {v}" for k, v in summary["by_harness"].items()))
-    cloned, joining = clone_books(args.url)
+    if cwd_root is not None and project_id is None:
+        print(
+            "No Cadri project linked for this repo yet. "
+            "Run `cadri project link --create` (or follow cadri-project-link) before seeding memory."
+        )
+    cloned, joining = clone_books(args.url, project_id=project_id)
     print(cloned)
     print(format_repo_choice(choose_repo(roots_for_sessions(chosen), Path.cwd())))
     if "codex" in harnesses:
@@ -435,7 +496,35 @@ def cmd_discover(args: argparse.Namespace) -> int:
             }
             for ref in refs
         ]
-        payload: object = rows if choice is None else {"sessions": rows, "repos": repo_payload(choice)}
+        if choice is None:
+            payload: object = rows
+        else:
+            from . import projects as project_mod
+
+            candidates = []
+            for item in choice.seen:
+                remote = project_mod.git_remote(Path(item.path))
+                candidates.append(
+                    {
+                        "path": item.path,
+                        "git_remote": remote,
+                        "session_count": item.sessions,
+                        "suggested_name": project_mod.suggested_name(item.path),
+                    }
+                )
+            payload = {
+                "sessions": rows,
+                "repos": repo_payload(choice),
+                "projects": {
+                    "candidates": candidates,
+                    "modes": ["this", "pick", "all"],
+                    "note": (
+                        "For each project: confirm or edit the name (default suggested_name), then choose "
+                        "visibility team (everyone on this Cadri team) or private (just this account until "
+                        "members are added). Visibility can change later."
+                    ),
+                },
+            }
         print(json.dumps(payload, indent=2))
         return 0
     for ref in refs:
@@ -451,6 +540,123 @@ def cmd_show(args: argparse.Namespace) -> int:
     raise CliError(f"no local session {args.thread_id}; list them with cadri discover")
 
 
+def cmd_project(args: argparse.Namespace) -> int:
+    from . import projects as project_mod
+
+    base = auth.server_url(args.url)
+    if args.project_command == "list":
+        for row in project_mod.load_bindings():
+            print(
+                f"{row.get('project_id')}\t{row.get('name') or ''}\t"
+                f"{row.get('git_remote') or row.get('git_root') or ''}"
+            )
+        import urllib.error
+        import urllib.request
+
+        request = urllib.request.Request(
+            f"{base}/api/projects",
+            headers={"Accept": "application/json", **auth.auth_headers(base)},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                remote = json.loads(response.read() or b"[]")
+        except (OSError, ValueError, urllib.error.HTTPError) as exc:
+            print(f"cadri: could not list remote projects: {exc}", file=sys.stderr)
+            return 0
+        if isinstance(remote, list):
+            print("--- remote ---")
+            for row in remote:
+                if isinstance(row, dict):
+                    print(
+                        f"{row.get('project_id')}\t{row.get('name')}\t"
+                        f"{row.get('visibility')}\t{row.get('git_remote') or ''}"
+                    )
+        return 0
+
+    if args.project_command == "skip":
+        root = git_toplevel(Path.cwd()) or Path.cwd()
+        project_mod.mark_unbound_skip(root)
+        print(f"Won't remind about linking {root} for a while. Run `cadri project link` when ready.")
+        return 0
+
+    # link
+    root = Path.cwd()
+    toplevel = git_toplevel(root) or root
+    remote = project_mod.git_remote(toplevel)
+    name = args.name or project_mod.suggested_name(toplevel)
+    project_id = args.project_id
+    if args.create:
+        payload = {"name": name, "visibility": args.visibility}
+        if remote:
+            payload["git_remote"] = remote
+        import urllib.request
+
+        request = urllib.request.Request(
+            f"{base}/api/projects",
+            data=json.dumps(payload).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                **auth.auth_headers(base),
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                created = json.loads(response.read() or b"{}")
+        except Exception as exc:
+            raise CliError(f"could not create project: {exc}") from exc
+        if not isinstance(created, dict) or not created.get("project_id"):
+            raise CliError("server did not return a project_id")
+        project_id = created["project_id"]
+        name = created.get("name") or name
+        print(f"created {project_id} ({name}, visibility={created.get('visibility')})")
+    if not project_id:
+        raise CliError("pass --project-id or --create")
+    me = {}
+    try:
+        import urllib.request
+
+        request = urllib.request.Request(
+            f"{base}/api/me",
+            headers={"Accept": "application/json", **auth.auth_headers(base)},
+            method="GET",
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            me = json.loads(response.read() or b"{}")
+    except Exception:
+        me = {}
+    project_mod.upsert_binding(
+        {
+            "project_id": project_id,
+            "name": name,
+            "git_remote": remote,
+            "git_root": str(toplevel.resolve()),
+            "url": base,
+            "org_id": me.get("org_id"),
+            "user_id": me.get("user_id") or auth.resolve_account_id(base),
+        }
+    )
+    project_mod.clear_unbound_skip(toplevel, remote)
+    print(f"linked {toplevel} -> {project_id}")
+    matching = project_mod.sessions_matching_root(
+        select_seed_sessions(discover_all(), time.time(), SEED_DAYS, SEED_LIMIT)[0],
+        toplevel,
+        remote=remote,
+    )
+    if matching:
+        print(f"Uploading {len(matching)} sessions for this project…")
+        summary = upload_sessions(base, matching, BACKFILL_MAX_BYTES)
+        print(
+            f"  uploaded {summary['uploaded']} sessions ({summary['bytes'] // 1024} KiB); "
+            f"skipped {summary['skipped']}; errors {summary['errors']}"
+        )
+    cloned, _joining = clone_books(args.url, project_id=project_id)
+    print(cloned)
+    return 0
+
+
 # --- memory -------------------------------------------------------------------------
 
 
@@ -458,13 +664,17 @@ def err(message: str) -> None:
     print(message, file=sys.stderr)
 
 
-def selected_books(scope: str, url: str | None) -> list[bk.Book]:
+def selected_books(scope: str, url: str | None, project_id: str | None = None) -> list[bk.Book]:
     scope = bk.canonical_scope(scope)
     scopes = ("team", "personal") if scope == "all" else (scope,)
-    found = {book.scope: book for book in bk.local_books(url)}
+    found = {book.scope: book for book in bk.local_books(url, project_id=project_id)}
     if all(name in found for name in scopes):
         return [found[name] for name in scopes]
-    return [bk.open_book(name, url) for name in scopes]
+    return [bk.open_book(name, url, project_id=project_id) for name in scopes]
+
+
+def memory_project_id(args: argparse.Namespace) -> str | None:
+    return getattr(args, "project", None)
 
 
 def human_author(base: str) -> push.Author:
@@ -488,7 +698,7 @@ def claim_started(digest: str | None) -> float | None:
 
 
 def memory_push(args: argparse.Namespace) -> int:
-    books = selected_books(args.book, args.url)
+    books = selected_books(args.book, args.url, project_id=memory_project_id(args))
     if args.abort or args.resume:
         status = 0
         for book in books:
@@ -510,7 +720,11 @@ def memory_push(args: argparse.Namespace) -> int:
 def memory_context(args: argparse.Namespace) -> int:
     adapter = adapters.get(args.harness) if args.harness else None
     names = adapter.names if adapter else context.Names()
-    books = [book for book in bk.local_books(args.url) if book.path.is_dir()]
+    books = [
+        book
+        for book in bk.local_books(args.url, project_id=memory_project_id(args))
+        if book.path.is_dir()
+    ]
     if not books:
         err("cadri: no memory books on this machine; run cadri memory clone")
         return 1
@@ -519,12 +733,13 @@ def memory_context(args: argparse.Namespace) -> int:
 
 
 def memory_status(args: argparse.Namespace) -> int:
-    books = bk.local_books(args.url)
+    books = bk.local_books(args.url, project_id=memory_project_id(args))
     if not books:
         print("No memory books yet; run cadri memory clone")
         return 1
     for book in books:
-        print(f"{book.label} book: {book.path}")
+        project = f" ({book.project_id})" if book.project_id else ""
+        print(f"{book.label} book{project}: {book.path}")
         if not book.cloned():
             print("  not cloned")
             continue
@@ -563,13 +778,14 @@ def cmd_mcp(_: argparse.Namespace) -> int:
 
 def memory_sync(args: argparse.Namespace) -> int:
     status = 0
-    for book in selected_books(args.scope, args.url):
+    for book in selected_books(args.scope, args.url, project_id=memory_project_id(args)):
         status = max(status, sync.pull(book, quiet=args.quiet))
     return status
 
 
 def cmd_memory(args: argparse.Namespace) -> int:
     action = args.memory_command
+    project_id = memory_project_id(args)
     try:
         if action == "push":
             return memory_push(args)
@@ -581,7 +797,7 @@ def cmd_memory(args: argparse.Namespace) -> int:
             return memory_sync(args)
         if action == "search":
             return memory_search(args)
-        book = bk.open_book(args.scope, args.url)
+        book = bk.open_book(args.scope, args.url, project_id=project_id)
         if action == "clone":
             bk.ensure_clone(book)
             if sync.pull(book, quiet=True):
@@ -620,6 +836,16 @@ def build_parser() -> argparse.ArgumentParser:
     login.add_argument("--no-browser", action="store_true")
     login.set_defaults(func=cmd_login)
 
+    account = sub.add_parser("account", help="List or switch Cadri accounts on this machine")
+    account_sub = account.add_subparsers(dest="account_command", required=True)
+    account_list = account_sub.add_parser("list", help="Show saved accounts for a server URL")
+    account_list.add_argument("--url", default=None)
+    account_list.set_defaults(func=cmd_account)
+    account_use = account_sub.add_parser("use", help="Activate a saved account (user id or email)")
+    account_use.add_argument("selector")
+    account_use.add_argument("--url", default=None)
+    account_use.set_defaults(func=cmd_account)
+
     init = sub.add_parser("init", help="Sign in, install Cadri into each agent, upload recent sessions, clone memory")
     init.add_argument("--url", default=None)
     init.add_argument("--local", action="store_true", help="Target localhost Cadri (no WorkOS by default)")
@@ -654,6 +880,27 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("thread_id")
     show.set_defaults(func=cmd_show)
 
+    project_cmd = sub.add_parser("project", help="List or link Cadri projects for this machine")
+    project_sub = project_cmd.add_subparsers(dest="project_command", required=True)
+    project_list = project_sub.add_parser("list", help="Show local bindings (and remote projects when signed in)")
+    project_list.add_argument("--url", default=None)
+    project_list.set_defaults(func=cmd_project)
+    project_link = project_sub.add_parser("link", help="Bind this git repo to a Cadri project")
+    project_link.add_argument("--url", default=None)
+    project_link.add_argument("--create", action="store_true", help="POST /api/projects then bind")
+    project_link.add_argument("--name", default=None, help="Project display name (default: directory name)")
+    project_link.add_argument(
+        "--visibility",
+        choices=["team", "private"],
+        default="team",
+        help="team = whole Cadri team; private = this account (+ members you add later)",
+    )
+    project_link.add_argument("--project-id", default=None, help="Bind to an existing project id")
+    project_link.set_defaults(func=cmd_project)
+    project_skip = project_sub.add_parser("skip", help="Stop unbound-project reminders for this repo for a while")
+    project_skip.add_argument("--url", default=None)
+    project_skip.set_defaults(func=cmd_project)
+
     mcp_cmd = sub.add_parser("mcp", help="Serve the Cadri search tool over MCP on stdio")
     mcp_cmd.set_defaults(func=cmd_mcp)
 
@@ -663,6 +910,11 @@ def build_parser() -> argparse.ArgumentParser:
     def child(name: str, help_text: str) -> argparse.ArgumentParser:
         parser = mem_sub.add_parser(name, help=help_text)
         parser.add_argument("--url", default=None)
+        parser.add_argument(
+            "--project",
+            default=None,
+            help="project id for the team book (default: binding for the current directory)",
+        )
         parser.set_defaults(func=cmd_memory)
         return parser
 
@@ -716,6 +968,10 @@ def command_label(args: argparse.Namespace) -> str | None:
         return None
     if command == "memory":
         return f"memory_{args.memory_command}"
+    if command == "project":
+        return f"project_{args.project_command}"
+    if command == "account":
+        return f"account_{args.account_command}"
     if command == "hook":
         target = args.target if args.target in EVENTS else "other"
         return f"hook_{target}"

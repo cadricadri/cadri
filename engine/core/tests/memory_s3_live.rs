@@ -34,6 +34,7 @@ struct Book {
     org: String,
     user: String,
     scope: &'static str,
+    project: Option<String>,
     conflict: Option<Conflict>,
 }
 
@@ -71,6 +72,7 @@ fn books() -> Vec<Book> {
             org: format!("org-{index:02}"),
             user: "default".into(),
             scope: "team",
+            project: Some(format!("proj-{index:02}")),
             conflict,
         });
     }
@@ -79,6 +81,7 @@ fn books() -> Vec<Book> {
             org: format!("org-{index:02}"),
             user: format!("ada-{index}"),
             scope: "personal",
+            project: None,
             conflict: None,
         });
     }
@@ -232,7 +235,11 @@ fn fetch_main(client: &Client, url: &str) -> String {
 }
 
 fn url(addr: std::net::SocketAddr, book: &Book) -> String {
-    format!("http://{addr}/git/{}", book.git_name())
+    let base = format!("http://{addr}/git/{}", book.git_name());
+    match book.project.as_deref() {
+        Some(project) => format!("{base}?project={project}"),
+        None => base,
+    }
 }
 
 fn push_later(client: Client, url: String) -> std::thread::JoinHandle<PushResult> {
@@ -252,20 +259,26 @@ struct PushResult {
 
 fn store(addr: std::net::SocketAddr, book: &Book) -> Value {
     let path = if book.scope == "personal" {
-        "/api/memories?scope=personal"
+        "/api/memories?scope=personal".into()
     } else {
-        "/api/memories"
+        format!(
+            "/api/memories?project={}",
+            book.project.as_deref().expect("team book project")
+        )
     };
-    json_at(addr, book, path)
+    json_at(addr, book, &path)
 }
 
 fn log(addr: std::net::SocketAddr, book: &Book) -> Value {
     let path = if book.scope == "personal" {
-        "/api/memories/log?scope=personal"
+        "/api/memories/log?scope=personal".into()
     } else {
-        "/api/memories/log"
+        format!(
+            "/api/memories/log?project={}",
+            book.project.as_deref().expect("team book project")
+        )
     };
-    json_at(addr, book, path)
+    json_at(addr, book, &path)
 }
 
 fn json_at(addr: std::net::SocketAddr, book: &Book, path: &str) -> Value {
@@ -582,8 +595,13 @@ async fn live_s3_many_books_and_conflicting_pushes() {
     }
 
     for book in &books {
-        let repo_id = memory_repo_id(&book.org, book.scope, book.repo_user())
-            .unwrap_or_else(|| panic!("repo id for {}", book.label()));
+        let repo_id = memory_repo_id(
+            &book.org,
+            book.scope,
+            book.repo_user(),
+            book.project.as_deref(),
+        )
+        .unwrap_or_else(|| panic!("repo id for {}", book.label()));
         let prefix = format!("repos/{repo_id}/");
         let keys = list_keys(&bucket, &prefix);
         let entries = keys.iter().filter(|key| key.contains("/log/")).count();

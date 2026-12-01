@@ -142,11 +142,56 @@ pub static SESSIONS: Table = Table {
         bool_default("has_writes"),
         int_default("bytes"),
         text_default("view", DefaultValue::EmptyObject),
+        text("project_id"),
+        text("cwd"),
+        text("git_remote"),
+        text("git_root"),
     ],
     primary_key: &["org_id", "session_id"],
+    indexes: &[
+        Index {
+            name: "sessions_org_updated",
+            columns: "org_id, updated_at DESC",
+        },
+        Index {
+            name: "sessions_org_project",
+            columns: "org_id, project_id",
+        },
+    ],
+};
+
+pub static PROJECTS: Table = Table {
+    name: "projects",
+    columns: &[
+        text_required("org_id"),
+        text_required("project_id"),
+        text_required("name"),
+        text("git_remote"),
+        text_required("visibility"),
+        text_required("created_by"),
+        text_required("created_at"),
+        text_required("updated_at"),
+    ],
+    primary_key: &["org_id", "project_id"],
     indexes: &[Index {
-        name: "sessions_org_updated",
+        name: "projects_org_updated",
         columns: "org_id, updated_at DESC",
+    }],
+};
+
+pub static PROJECT_MEMBERS: Table = Table {
+    name: "project_members",
+    columns: &[
+        text_required("org_id"),
+        text_required("project_id"),
+        text_required("user_id"),
+        text_required("role"),
+        text_required("created_at"),
+    ],
+    primary_key: &["org_id", "project_id", "user_id"],
+    indexes: &[Index {
+        name: "project_members_user",
+        columns: "org_id, user_id",
     }],
 };
 
@@ -181,7 +226,17 @@ pub static SEEN_USERS: Table = Table {
     indexes: &[],
 };
 
-pub const TABLES: &[&Table] = &[&SESSIONS, &BILLING, &BILLING_EVENTS, &SEEN_USERS];
+pub const TABLES: &[&Table] = &[
+    &SESSIONS,
+    &PROJECTS,
+    &PROJECT_MEMBERS,
+    &BILLING,
+    &BILLING_EVENTS,
+    &SEEN_USERS,
+];
+
+/// Soft product cap; creating the next project returns `project_limit`.
+pub const MAX_PROJECTS_PER_ORG: i64 = 50;
 
 fn type_name(kind: Kind, dialect: Dialect) -> &'static str {
     match (kind, dialect) {
@@ -291,24 +346,27 @@ pub fn render(sql: &str, dialect: Dialect) -> String {
 pub(crate) const SESSION_COLUMNS: &str = "session_id, hook_event, created_at, updated_at,
          user_id, harness, harness_version, model, model_version, client_timestamp,
          prompt, preview, started_at, ended_at, user_turns, assistant_turns, tool_calls,
-         tool_counts, has_writes, bytes";
+         tool_counts, has_writes, bytes, project_id, cwd, git_remote, git_root";
 
 /// One upsert for both dialects. `?8` is the uploaded model, `?18` is the model
 /// parsed from the transcript. A blank later upload must not wipe the harness,
-/// the user, or a model already stored.
+/// the user, or a model already stored. Project fields coalesce so a later upload
+/// without them keeps the binding.
 const SESSION_UPSERT: &str = "
 INSERT INTO sessions (
     org_id, session_id, hook_event, created_at, updated_at,
     user_id, harness, harness_version, model, model_version,
     client_timestamp, preview, bytes, view,
     prompt, started_at, ended_at, user_turns, assistant_turns,
-    tool_calls, tool_counts, has_writes
+    tool_calls, tool_counts, has_writes,
+    project_id, cwd, git_remote, git_root
 ) VALUES (
     ?1, ?2, ?3, ?4, ?4,
     ?5, ?6, ?7, COALESCE(?8, ?18), ?9,
     ?10, ?11, ?12, ?13,
     ?14, ?15, ?16, ?17, ?19,
-    ?20, ?21, ?22
+    ?20, ?21, ?22,
+    ?23, ?24, ?25, ?26
 )
 ON CONFLICT (org_id, session_id) DO UPDATE SET
     hook_event = COALESCE(EXCLUDED.hook_event, sessions.hook_event),
@@ -329,7 +387,11 @@ ON CONFLICT (org_id, session_id) DO UPDATE SET
     assistant_turns = EXCLUDED.assistant_turns,
     tool_calls = EXCLUDED.tool_calls,
     tool_counts = EXCLUDED.tool_counts,
-    has_writes = EXCLUDED.has_writes
+    has_writes = EXCLUDED.has_writes,
+    project_id = COALESCE(EXCLUDED.project_id, sessions.project_id),
+    cwd = COALESCE(EXCLUDED.cwd, sessions.cwd),
+    git_remote = COALESCE(EXCLUDED.git_remote, sessions.git_remote),
+    git_root = COALESCE(EXCLUDED.git_root, sessions.git_root)
 ";
 
 pub(crate) fn session_upsert(dialect: Dialect) -> String {

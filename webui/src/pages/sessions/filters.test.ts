@@ -10,6 +10,7 @@ function filters(overrides: Partial<ReturnType<typeof readFilters>> = {}) {
     harness: null,
     model: null,
     user: null,
+    project: null,
     ...overrides,
   };
 }
@@ -79,5 +80,19 @@ describe("session filters", () => {
       harness: null,
     });
     expect(next.toString()).toBe("");
+  });
+
+  it("filters by project id and unassigned", () => {
+    const rows = [
+      row({ session_id: "a", started_at: "2026-11-01T12:00:00", project_id: "proj_1" }),
+      row({ session_id: "b", started_at: "2026-11-01T12:00:00", project_id: "proj_2" }),
+      row({ session_id: "c", started_at: "2026-11-01T12:00:00" }),
+    ];
+    expect(
+      applyFilters(rows, filters({ project: "proj_1" }), now).map((item) => item.session_id),
+    ).toEqual(["a"]);
+    expect(
+      applyFilters(rows, filters({ project: "__unassigned__" }), now).map((item) => item.session_id),
+    ).toEqual(["c"]);
   });
 });

@@ -10,7 +10,11 @@ export type Filters = {
   harness: string | null;
   model: string | null;
   user: string | null;
+  /** Project id, or `__unassigned__` for sessions with no project. */
+  project: string | null;
 };
+
+export const UNASSIGNED_PROJECT = "__unassigned__";
 
 export const RANGE_LABELS: Record<RangeKey, string> = {
   "1d": "1 day",
@@ -40,6 +44,7 @@ export function readFilters(params: URLSearchParams): Filters {
     harness: params.get("harness") || null,
     model: params.get("model") || null,
     user: params.get("user") || null,
+    project: params.get("project") || null,
   };
 }
 
@@ -119,6 +124,15 @@ export function matchesFacets(row: SessionRow, filters: Filters): boolean {
   }
   if (filters.user && (row.user_id ?? "") !== filters.user) {
     return false;
+  }
+  if (filters.project) {
+    if (filters.project === UNASSIGNED_PROJECT) {
+      if (row.project_id) {
+        return false;
+      }
+    } else if ((row.project_id ?? "") !== filters.project) {
+      return false;
+    }
   }
   return true;
 }

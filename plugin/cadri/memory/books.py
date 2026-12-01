@@ -1,15 +1,13 @@
 """Where the team and personal memory books live, and how to reach them.
 
 Layout under ~/.cadri/memory (or $CADRI_HOME/memory):
-  <host>/<org_id>/team/                clone of <base>/git/team.git
+  <host>/<org_id>/<project_id>/team/   clone of <base>/git/team.git?project=<id>
   <host>/<org_id>/user-<user_id>/      clone of <base>/git/personal.git
                                        (the directory keeps the user- prefix so
                                        clones from before the personal rename still open)
-  <host>/<org_id>/<book>.lock          held around every git operation on the clone
-  <host>/<org_id>/<book>.edits.jsonl   which session edited which file (see edits.py)
-  <host>/<org_id>/<book>.index.json    file descriptions for the session-start tree (see recall.py)
-  <host>/<org_id>/<book>.repair/       scratch worktree while a push conflict is resolved
-  <host>/<org_id>/<book>.repair.json   marker for that repair
+  Sibling .lock / .edits.jsonl / .index.json / .repair* sit next to each clone.
+
+Team books always require a project id. Personal books are per account (org+user).
 
 The access token is passed to git with `-c http.extraHeader=...` per command and
 is never written to disk.
@@ -69,30 +67,42 @@ def canonical_scope(scope: str) -> str:
 class Book:
     """One book of one signed-in identity: where it lives and how to reach it."""
 
-    def __init__(self, base: str, org_id: str, user_id: str, scope: str):
+    def __init__(self, base: str, org_id: str, user_id: str, scope: str, project_id: str | None = None):
         scope = canonical_scope(scope)
         if scope not in ("team", "personal"):
             raise MemoryFailure(f"unknown scope {scope!r}; use team or personal")
+        if scope == "team" and not project_id:
+            raise MemoryFailure(
+                "team book requires a project; run `cadri project link` or pass --project"
+            )
         self.base = base
         self.scope = scope
         self.user_id = user_id
+        self.project_id = project_id if scope == "team" else None
         # The folder prefix stays `user-` so an existing clone still opens.
         self.name = "team" if scope == "team" else f"user-{safe_part(user_id)}"
         self.label = "team" if scope == "team" else "personal"
-        self.org_dir = memory_root() / host_dir_name(base) / safe_part(org_id)
+        org = memory_root() / host_dir_name(base) / safe_part(org_id)
+        self.org_dir = org / safe_part(self.project_id) if self.project_id else org
         self.path = self.org_dir / self.name
 
     def __repr__(self) -> str:
-        return f"Book({self.label}, {self.path})"
+        project = f", project={self.project_id}" if self.project_id else ""
+        return f"Book({self.label}{project}, {self.path})"
 
     @property
     def remote(self) -> str:
+        # Git cannot append /info/refs onto a remote that already has a query
+        # string, so the project goes in X-Cadri-Project (see git()). Memory
+        # edit APIs still use ?project= via `query`.
         name = "team.git" if self.scope == "team" else "personal.git"
         return f"{self.base}/git/{name}"
 
     @property
     def query(self) -> str:
-        return "" if self.scope == "team" else "?scope=personal"
+        if self.scope == "personal":
+            return "?scope=personal"
+        return f"?project={urllib.parse.quote(self.project_id or '')}"
 
     def sibling(self, suffix: str) -> Path:
         return self.org_dir / f"{self.name}{suffix}"
@@ -153,23 +163,49 @@ def identity(base: str, timeout: float = REQUEST_TIMEOUT, refresh: bool = False)
         raise
 
 
-def books_for(base: str, ident: dict) -> list[Book]:
-    return [Book(base, ident["org_id"], ident["user_id"], scope) for scope in ("team", "personal")]
+def books_for(base: str, ident: dict, project_id: str | None = None) -> list[Book]:
+    books: list[Book] = []
+    if project_id:
+        books.append(Book(base, ident["org_id"], ident["user_id"], "team", project_id=project_id))
+    books.append(Book(base, ident["org_id"], ident["user_id"], "personal"))
+    return books
 
 
-def local_books(base: str | None = None) -> list[Book]:
+def resolve_project_id(base: str, project_id: str | None = None, cwd: str | Path | None = None) -> str | None:
+    if project_id:
+        return project_id
+    from .. import projects
+
+    binding = projects.resolve_from_cwd(cwd if cwd is not None else Path.cwd(), url=base)
+    if binding and isinstance(binding.get("project_id"), str):
+        return binding["project_id"]
+    return None
+
+
+def local_books(base: str | None = None, project_id: str | None = None, cwd: str | Path | None = None) -> list[Book]:
     """The books of the last identity seen, without touching the network. Empty before first sign-in."""
     base = auth.server_url(base)
     cached = cached_identity(base)
     if not cached.get("org_id") or not cached.get("user_id"):
         return []
-    return books_for(base, cached)
+    return books_for(base, cached, project_id=resolve_project_id(base, project_id, cwd))
 
 
-def open_book(scope: str, url: str | None = None) -> Book:
+def open_book(
+    scope: str,
+    url: str | None = None,
+    project_id: str | None = None,
+    cwd: str | Path | None = None,
+) -> Book:
     base = auth.server_url(url)
     ident = identity(base)
-    return Book(base, ident["org_id"], ident["user_id"], scope)
+    scope = canonical_scope(scope)
+    resolved = resolve_project_id(base, project_id, cwd) if scope == "team" else None
+    if scope == "team" and not resolved:
+        raise MemoryFailure(
+            "team book requires a project; run `cadri project link` from this repo or pass --project"
+        )
+    return Book(base, ident["org_id"], ident["user_id"], scope, project_id=resolved)
 
 
 def http_json(
@@ -228,7 +264,9 @@ def git(
         token = auth.auth_headers(book.base, refresh_timeout=min(5.0, timeout)).get("Authorization")
         # A server in auth mode none needs no header; one that wants it answers 401.
         if token:
-            header = ["-c", f"http.extraHeader=Authorization: {token}"]
+            header += ["-c", f"http.extraHeader=Authorization: {token}"]
+        if book.project_id:
+            header += ["-c", f"http.extraHeader=X-Cadri-Project: {book.project_id}"]
     command = ["git", *header, *GIT_IDENTITY, *args]
     merged = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_EDITOR="true", **(env or {}))
     try:

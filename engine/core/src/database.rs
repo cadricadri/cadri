@@ -7,6 +7,7 @@ use sqlx::PgPool;
 
 use crate::db::{self, IncomingSession, SessionRecord, StoredSession};
 use crate::pg;
+use crate::projects::{self, CreateProject, Project, ProjectError, UpdateProject};
 
 /// One open engine database. Cheap to clone: SQLite is an `Arc`, Postgres is a pool handle.
 #[derive(Clone)]
@@ -118,6 +119,139 @@ impl Database {
                     .map_err(|err| err.to_string())
             }
             Kind::Postgres(pool) => pg::contributor_counts(pool).await,
+        }
+    }
+
+    pub(crate) async fn create_project(
+        &self,
+        org_id: &str,
+        user_id: &str,
+        body: &CreateProject,
+    ) -> Result<Project, ProjectError> {
+        match &self.kind {
+            Kind::Sqlite(connection) => {
+                let connection = lock(connection).map_err(|_| ProjectError::NotFound)?;
+                projects::create(&connection, org_id, user_id, body)
+            }
+            Kind::Postgres(pool) => pg::create_project(pool, org_id, user_id, body).await,
+        }
+    }
+
+    pub(crate) async fn list_projects(
+        &self,
+        org_id: &str,
+        user_id: &str,
+    ) -> Result<Vec<Project>, ProjectError> {
+        match &self.kind {
+            Kind::Sqlite(connection) => {
+                let connection = lock(connection).map_err(|_| ProjectError::NotFound)?;
+                projects::list_visible(&connection, org_id, user_id)
+            }
+            Kind::Postgres(pool) => pg::list_projects(pool, org_id, user_id).await,
+        }
+    }
+
+    pub(crate) async fn get_project(
+        &self,
+        org_id: &str,
+        project_id: &str,
+    ) -> Result<Option<Project>, ProjectError> {
+        match &self.kind {
+            Kind::Sqlite(connection) => {
+                let connection = lock(connection).map_err(|_| ProjectError::NotFound)?;
+                projects::get(&connection, org_id, project_id)
+            }
+            Kind::Postgres(pool) => pg::get_project(pool, org_id, project_id).await,
+        }
+    }
+
+    pub(crate) async fn update_project(
+        &self,
+        org_id: &str,
+        project_id: &str,
+        user_id: &str,
+        body: &UpdateProject,
+    ) -> Result<Project, ProjectError> {
+        match &self.kind {
+            Kind::Sqlite(connection) => {
+                let connection = lock(connection).map_err(|_| ProjectError::NotFound)?;
+                projects::update_project(&connection, org_id, project_id, user_id, body)
+            }
+            Kind::Postgres(pool) => {
+                pg::update_project(pool, org_id, project_id, user_id, body).await
+            }
+        }
+    }
+
+    pub(crate) async fn project_member_role(
+        &self,
+        org_id: &str,
+        project_id: &str,
+        user_id: &str,
+    ) -> Result<Option<String>, ProjectError> {
+        match &self.kind {
+            Kind::Sqlite(connection) => {
+                let connection = lock(connection).map_err(|_| ProjectError::NotFound)?;
+                projects::member_role(&connection, org_id, project_id, user_id)
+            }
+            Kind::Postgres(pool) => {
+                pg::project_member_role(pool, org_id, project_id, user_id).await
+            }
+        }
+    }
+
+    pub(crate) async fn add_project_member(
+        &self,
+        org_id: &str,
+        project_id: &str,
+        actor_id: &str,
+        member_id: &str,
+        role: &str,
+    ) -> Result<(), ProjectError> {
+        match &self.kind {
+            Kind::Sqlite(connection) => {
+                let connection = lock(connection).map_err(|_| ProjectError::NotFound)?;
+                projects::add_member(&connection, org_id, project_id, actor_id, member_id, role)
+            }
+            Kind::Postgres(pool) => {
+                pg::add_project_member(pool, org_id, project_id, actor_id, member_id, role).await
+            }
+        }
+    }
+
+    pub(crate) async fn remove_project_member(
+        &self,
+        org_id: &str,
+        project_id: &str,
+        actor_id: &str,
+        member_id: &str,
+    ) -> Result<(), ProjectError> {
+        match &self.kind {
+            Kind::Sqlite(connection) => {
+                let connection = lock(connection).map_err(|_| ProjectError::NotFound)?;
+                projects::remove_member(&connection, org_id, project_id, actor_id, member_id)
+            }
+            Kind::Postgres(pool) => {
+                pg::remove_project_member(pool, org_id, project_id, actor_id, member_id).await
+            }
+        }
+    }
+
+    pub(crate) async fn session_visible(
+        &self,
+        org_id: &str,
+        user_id: &str,
+        project_id: Option<&str>,
+        session_user_id: Option<&str>,
+    ) -> Result<bool, ProjectError> {
+        match &self.kind {
+            Kind::Sqlite(connection) => {
+                let connection = lock(connection).map_err(|_| ProjectError::NotFound)?;
+                projects::session_visible(&connection, org_id, user_id, project_id, session_user_id)
+            }
+            Kind::Postgres(pool) => {
+                pg::session_visible(pool, org_id, user_id, project_id, session_user_id).await
+            }
         }
     }
 }
