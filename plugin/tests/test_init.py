@@ -13,9 +13,10 @@ from pathlib import Path
 from unittest import mock
 
 from test_plugin import FakeCadri
-from support import BooksTestCase
+from support import FIXTURE_REMOTE, BooksTestCase
 
 from cadri import cli
+from cadri import projects
 from cadri.memory import books as bk
 
 
@@ -40,6 +41,18 @@ class InitHarness:
         os.environ["CADRI_URL"] = self.server.url
         for key in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME"):
             os.environ.pop(key, None)
+        # Point the fixture binding at this FakeCadri URL (BooksTestCase used BASE).
+        projects.upsert_binding(
+            {
+                "project_id": self.project_id,
+                "name": "fixture",
+                "git_root": str(self.work),
+                "git_remote": FIXTURE_REMOTE,
+                "url": self.server.url,
+                "org_id": "org1",
+                "user_id": "u1",
+            }
+        )
         self.plant_session()
 
     def plant_session(self, body: str = '{"type":"user","message":{"content":"hello from the session"}}\n') -> None:
@@ -126,7 +139,7 @@ class InitTests(InitHarness, BooksTestCase):
         self.assertEqual(upload["body"]["hook_event"], "backfill")
         self.assertEqual(upload["body"]["harness"], "claude_code")
         self.assertIn("hello from the session", upload["body"]["content"])
-        cloned = bk.Book(self.server.url, "org1", "u1", "team")
+        cloned = bk.Book(self.server.url, "org1", "u1", "team", project_id=self.project_id)
         self.assertTrue((cloned.path / "MEMORY.md").is_file())
 
 

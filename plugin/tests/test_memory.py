@@ -66,7 +66,14 @@ class BookTests(BooksTestCase):
         with self.assertRaisesRegex(bk.MemoryFailure, "requires a project"):
             bk.Book("https://app.cadri.io", "o", "u", "team")
 
-    def test_local_books_without_project_are_personal_only(self):
+    def test_local_books_follow_the_cwd_binding(self):
+        self.assertEqual(
+            [book.path for book in bk.local_books()],
+            [self.team.path, self.personal.path],
+        )
+        from cadri import projects
+
+        projects.save_bindings([])
         self.assertEqual([book.path for book in bk.local_books()], [self.personal.path])
         self.assertEqual(
             [book.path for book in bk.local_books(project_id="proj_1")],
@@ -471,7 +478,7 @@ class CliTests(BooksTestCase):
             code, out, err = self.cli("memory", "write", "notes.md", "-m", "Add notes", "--agent", "bot-1", stdin="hello\n", server=server)
         self.assertEqual(code, 0, err)
         post = next(r for r in server.requests if r["method"] == "POST")
-        self.assertEqual(post["url"], f"{BASE}/api/memories/commits?view=tree")
+        self.assertEqual(post["url"], f"{BASE}/api/memories/commits?view=tree&project=proj_1")
         self.assertEqual(
             post["body"],
             {

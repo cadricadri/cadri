@@ -19,11 +19,13 @@ from unittest import mock
 PLUGIN = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN))
 
+from cadri import projects  # noqa: E402
 from cadri.memory import books as bk  # noqa: E402
 from cadri.state import write_json  # noqa: E402
 
 BASE = "http://127.0.0.1:8080"
 TOKEN = "secret-token-123"
+FIXTURE_REMOTE = "https://github.com/example/fixture"
 
 
 def run_git(cwd: Path, *args: str) -> str:
@@ -65,6 +67,25 @@ class BooksTestCase(unittest.TestCase):
         self.addCleanup(remote.stop)
         write_json(bk.identity_path(BASE), {"org_id": "org1", "user_id": "u1", "email": "me@example.com", "checked_at": time.time()})
         self.project_id = "proj_1"
+        # Linked work tree so CLI/hooks resolve the team book without --project.
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+        run_git(self.work, "init", "--quiet", "-b", "main")
+        run_git(self.work, "remote", "add", "origin", f"{FIXTURE_REMOTE}.git")
+        previous = Path.cwd()
+        os.chdir(self.work)
+        self.addCleanup(os.chdir, previous)
+        projects.upsert_binding(
+            {
+                "project_id": self.project_id,
+                "name": "fixture",
+                "git_root": str(self.work),
+                "git_remote": FIXTURE_REMOTE,
+                "url": BASE,
+                "org_id": "org1",
+                "user_id": "u1",
+            }
+        )
         self.team = bk.Book(BASE, "org1", "u1", "team", project_id=self.project_id)
         self.personal = bk.Book(BASE, "org1", "u1", "personal")
         for book in (self.team, self.personal):

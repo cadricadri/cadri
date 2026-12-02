@@ -64,7 +64,11 @@ class ClaudeTests(HookTestCase):
         self.assertNotIn("cadri:", context)
 
     def start(self, **extra):
-        return self.json_hook("claude", "session-start", {"session_id": "c1", "source": "startup", "cwd": str(self.tmp), **extra})
+        return self.json_hook(
+            "claude",
+            "session-start",
+            {"session_id": "c1", "source": "startup", "cwd": str(self.work), **extra},
+        )
 
     def test_session_start_shows_an_update_notice_once(self):
         path = Path(os.environ["CADRI_HOME"]) / "state" / "update-notice"
