@@ -68,7 +68,7 @@ Localhost: https://cadri.io/docs/localhost/, or `curl -fsSL https://cadri.io/ins
 `install.sh` installs the newest `plugin-v*` GitHub release. Installed copies check that release once a day and only move forward, so cut one when the plugin is ready to leave running for a day, not on every commit. A broken intermediate commit would be what some machines run until their next check. Engine and web UI commits are not plugin releases.
 
 ```sh
-plugin/scripts/release 0.2.0
+plugin/scripts/release 0.2.1
 ```
 
 If `install.sh` changed, copy it to `landingpage/install.sh` and deploy the landing page. If `scripts/install-local.sh` changed, copy it to `landingpage/install-local.sh` and deploy the landing page.

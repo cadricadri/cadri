@@ -1,7 +1,7 @@
 {
   "name": "cadri",
   "description": "Team and personal memory for Claude Code: loaded at session start, searched on each prompt, kept up to date by a background memory keeper.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": {
     "name": "Cadri"
   },

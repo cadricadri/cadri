@@ -44,7 +44,7 @@ def handle(message: dict) -> dict | None:
         return _result(identity, {
             "protocolVersion": PROTOCOL,
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "cadri", "version": "0.2.0"},
+            "serverInfo": {"name": "cadri", "version": "0.2.1"},
         })
     if method == "ping":
         return _result(identity, {})
