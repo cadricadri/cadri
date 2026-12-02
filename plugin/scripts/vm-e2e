@@ -7,11 +7,13 @@
 #                                   stays in the foreground until Ctrl-C, which stops both
 #   plugin/scripts/vm-e2e resume    boot an existing stopped test VM (keeps agent sign-ins),
 #                                   reinstall this working tree, and wait like `up`
+#   plugin/scripts/vm-e2e projects  scripted project ACL check (host curl; VM CLI if running)
 #   plugin/scripts/vm-e2e ssh [cmd] a shell (or command) in the running test VM
 #   plugin/scripts/vm-e2e stop      stop the VM and the engine from another terminal
 #
-# The engine runs without auth on this Mac; the VM reaches it at the bridge address.
-# Agents still need their own sign-in inside the VM (see `start`'s output).
+# The engine runs with CADRI_TEST_HEADER_AUTH on this Mac (Bearer ada/sam → distinct
+# identities). The VM reaches it at the bridge address with CADRI_API_TOKEN=ada by default.
+# Agents still need their own sign-in inside the VM (see `up`/`resume` output).
 set -euo pipefail
 
 RAW="cadri-raw"
@@ -36,15 +38,24 @@ teardown() {
 
 boot() {
   local name="$1"
-  tart run --no-graphics "$name" >"$STATE/$name.run.log" 2>&1 &
-  children+=($!)
-  IP="$(tart ip --wait 180 "$name")"
+  # Keep tart run out of this shell's job table so agent SIGHUP / EXIT teardown
+  # does not kill the VM mid-boot; we still stop it explicitly in up/resume traps.
+  nohup tart run --no-graphics "$name" >"$STATE/$name.run.log" 2>&1 &
+  disown $! 2>/dev/null || true
+  IP="$(tart ip --wait 180 "$name")" || die "tart ip timed out for $name; see $STATE/$name.run.log"
   HOST="${IP%.*}.1"
   for _ in $(seq 90); do
-    nc -z -G 2 "$IP" 22 2>/dev/null && return
+    if nc -z -G 2 "$IP" 22 2>/dev/null; then
+      # Guest SSH accepts connections before Remote Login is fully ready.
+      if ssh -i "$KEY" "${ssh_opts[@]}" -o BatchMode=yes -o ConnectTimeout=3 "admin@$IP" true 2>/dev/null; then
+        return
+      fi
+      # Key may not be authorized yet (first boot of a clone).
+      return
+    fi
     sleep 2
   done
-  die "cannot reach $name at $IP (System Settings > Privacy & Security > Local Network for this terminal)"
+  die "cannot reach $name at $IP (wait for boot, or System Settings > Privacy & Security > Local Network for this terminal)"
 }
 
 authorize() {
@@ -63,13 +74,17 @@ vm() { ssh -i "$KEY" "${ssh_opts[@]}" "admin@$IP" "$@"; }
 # Claude Code and the Cursor CLI keep sign-ins in the login keychain, which SSH sessions
 # find locked; the test VM's password is the Tart default.
 UNLOCK='security unlock-keychain -p admin login.keychain >/dev/null 2>&1'
-ENVIRON="$UNLOCK; export PATH=\$HOME/.local/bin:\$HOME/.opencode/bin:\$PATH"
+# Default Cadri identity inside the VM is ada (CADRI_TEST_HEADER_AUTH on the host engine).
+ENVIRON="$UNLOCK; export PATH=\$HOME/.local/bin:\$HOME/.opencode/bin:\$PATH; export CADRI_API_TOKEN=\${CADRI_API_TOKEN:-ada}"
 vm_env() { vm "$ENVIRON; $*"; }
 vm_tty() { ssh -t -i "$KEY" "${ssh_opts[@]}" "admin@$IP" "$@"; }
 current_ip() {
   tart list | grep -E "^local +$VM +.*running" >/dev/null || die "$VM is not running; start it with: $0 up"
   IP="$(tart ip "$VM")"
   HOST="${IP%.*}.1"
+}
+vm_running() {
+  tart list 2>/dev/null | grep -E "^local +$VM +.*running" >/dev/null
 }
 
 prepare() {
@@ -122,17 +137,27 @@ serve_tree() {
 
 engine() {
   local bin="${CADRI_ENGINE_BIN:-${CARGO_TARGET_DIR:-$root/engine/target}/debug/cadri-engine}"
-  [[ -x "$bin" ]] || (cd "$root/engine" && cargo build --bin cadri-engine)
+  if [[ -z "${CADRI_ENGINE_BIN:-}" ]]; then
+    (cd "$root/engine" && cargo build --bin cadri-engine)
+  elif [[ ! -x "$bin" ]]; then
+    die "CADRI_ENGINE_BIN is not executable: $bin"
+  fi
   lsof -ti "tcp:$ENGINE_PORT" | xargs kill 2>/dev/null || true
   rm -rf "$STATE/engine" && mkdir -p "$STATE/engine"
+  CADRI_TEST_HEADER_AUTH=1 \
   CADRI_DB="$STATE/engine/t.db" CADRI_MEMORIES="$STATE/engine/mem" CADRI_BIND="0.0.0.0:$ENGINE_PORT" \
     "$bin" >"$STATE/engine.log" 2>&1 &
   children+=($!)
   for _ in $(seq 50); do
-    curl -fsS "http://127.0.0.1:$ENGINE_PORT/api/me" >/dev/null 2>&1 && return
+    curl -fsS -H "Authorization: Bearer ada" "http://127.0.0.1:$ENGINE_PORT/api/me" >/dev/null 2>&1 && return
     sleep 0.2
   done
   die "engine did not start; see $STATE/engine.log"
+}
+
+seed_vm_token() {
+  # Persist the default test identity for interactive shells (hooks inherit env from agents).
+  vm 'grep -qs "CADRI_API_TOKEN" ~/.zprofile || printf "export CADRI_API_TOKEN=ada\n" >>~/.zprofile'
 }
 
 up() {
@@ -142,7 +167,7 @@ up() {
   tart stop "$VM" >/dev/null 2>&1 || true
   tart delete "$VM" >/dev/null 2>&1 || true
   tart clone "$BASE" "$VM"
-  say "Engine on this Mac (no auth, fresh data)"
+  say "Engine on this Mac (CADRI_TEST_HEADER_AUTH, fresh data)"
   engine
   say "Booting $VM"
   boot "$VM"
@@ -151,9 +176,10 @@ up() {
   say "install.sh from this working tree"
   vm "curl -fsSL http://$HOST:$FILE_PORT/install.sh | env CADRI_PLUGIN_TGZ=http://$HOST:$FILE_PORT/cadri-plugin.tar.gz bash"
   vm "grep -qs unlock-keychain ~/.zprofile || echo '$UNLOCK' >>~/.zprofile"
+  seed_vm_token
   say "cadri init"
   vm_env "cadri init --local --url http://$HOST:$ENGINE_PORT && touch ~/.cadri/trace-hooks"
-  say "ready: $VM at $IP, engine at http://127.0.0.1:$ENGINE_PORT. Ctrl-C stops both."
+  say "ready: $VM at $IP, engine at http://127.0.0.1:$ENGINE_PORT (Bearer ada/sam). Ctrl-C stops both."
   wait
 }
 
@@ -176,7 +202,7 @@ resume() {
   tart list --quiet | grep -qx "$VM" || die "no $VM yet; run: $0 up"
   trap 'teardown; tart stop "$VM" >/dev/null 2>&1 || true' EXIT
   trap 'exit 130' INT TERM
-  say "Engine on this Mac"
+  say "Engine on this Mac (CADRI_TEST_HEADER_AUTH)"
   engine
   if ! tart list | grep -E "^local +$VM +.*running" >/dev/null; then
     say "Booting existing $VM"
@@ -188,9 +214,180 @@ resume() {
   echo "VM at $IP; this Mac is $HOST"
   authorize
   serve_tree
+  seed_vm_token
   sync_tree
-  say "ready: $VM at $IP, engine at http://127.0.0.1:$ENGINE_PORT. Ctrl-C stops both."
+  say "ready: $VM at $IP, engine at http://127.0.0.1:$ENGINE_PORT (Bearer ada/sam). Ctrl-C stops both."
   wait
+}
+
+# Host-side project ACL against CADRI_TEST_HEADER_AUTH (mirrors engine api sessions_follow_project_visibility).
+check_projects_host() {
+  local base="http://127.0.0.1:$ENGINE_PORT"
+  say "Host ACL: team / private / unbound sessions + invite"
+  ENGINE_BASE="$base" python3 - <<'PY'
+import json, os, sys, urllib.error, urllib.request
+
+base = os.environ["ENGINE_BASE"]
+
+def call(method, path, token, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(
+        f"{base}{path}",
+        data=data,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            **({"Content-Type": "application/json"} if data is not None else {}),
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as res:
+            raw = res.read()
+            return res.status, json.loads(raw) if raw else None
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        try:
+            payload = json.loads(raw) if raw else None
+        except json.JSONDecodeError:
+            payload = raw.decode("utf-8", "replace")
+        return exc.code, payload
+
+def must(cond, msg):
+    if not cond:
+        print(f"FAIL: {msg}", file=sys.stderr)
+        sys.exit(1)
+
+status, me = call("GET", "/api/me", "ada")
+must(status == 200 and me.get("user_id") == "user_ada" and me.get("org_id") == "org_vm", f"/api/me ada → {status} {me}")
+status, me = call("GET", "/api/me", "sam")
+must(status == 200 and me.get("user_id") == "user_sam", f"/api/me sam → {status} {me}")
+status, _ = call("GET", "/api/me", "nope")
+must(status == 401, f"bad token should 401, got {status}")
+
+status, team = call("POST", "/api/projects", "ada", {"name": "shared", "visibility": "team"})
+must(status == 201, f"create team → {status} {team}")
+team_id = team["project_id"]
+status, private = call("POST", "/api/projects", "ada", {"name": "secret", "visibility": "private"})
+must(status == 201, f"create private → {status} {private}")
+private_id = private["project_id"]
+
+for sid, content, project in (
+    ("sess-team", "team work", team_id),
+    ("sess-private", "private work", private_id),
+    ("sess-unbound", "no project yet", None),
+):
+    body = {"session_id": sid, "content": content}
+    if project is not None:
+        body["project_id"] = project
+    status, _ = call("POST", "/api/sessions", "ada", body)
+    must(status == 200, f"post {sid} → {status}")
+
+status, note = call(
+    "POST",
+    f"/api/memories/commits?project={private_id}",
+    "ada",
+    {"message": "private note", "changes": [{"op": "write", "path": "secret.md", "content": "nope"}]},
+)
+must(status == 200, f"private memory commit → {status} {note}")
+status, shared = call(
+    "POST",
+    f"/api/memories/commits?project={team_id}",
+    "ada",
+    {"message": "shared", "changes": [{"op": "write", "path": "README.md", "content": "hi"}]},
+)
+must(status == 200, f"team memory commit → {status} {shared}")
+
+status, ada_list = call("GET", "/api/sessions", "ada")
+must(status == 200, f"ada sessions → {status}")
+ada_ids = {row["session_id"] for row in ada_list}
+must({"sess-team", "sess-private", "sess-unbound"} <= ada_ids, f"ada missing sessions: {ada_ids}")
+
+status, sam_list = call("GET", "/api/sessions", "sam")
+must(status == 200, f"sam sessions → {status}")
+sam_ids = {row["session_id"] for row in sam_list}
+must("sess-team" in sam_ids, f"sam should see team session: {sam_ids}")
+must("sess-private" not in sam_ids, f"sam saw private session: {sam_ids}")
+must("sess-unbound" not in sam_ids, f"sam saw unbound session: {sam_ids}")
+
+status, _ = call("GET", "/api/sessions/sess-team", "sam")
+must(status == 200, f"sam get team session → {status}")
+status, _ = call("GET", "/api/sessions/sess-private", "sam")
+must(status == 404, f"sam get private session → {status}")
+status, _ = call("GET", "/api/sessions/sess-unbound", "sam")
+must(status == 404, f"sam get unbound session → {status}")
+
+status, body = call("GET", f"/api/memories?project={private_id}", "sam")
+must(status == 403 and isinstance(body, dict) and body.get("error") == "project_forbidden",
+     f"sam private book → {status} {body}")
+status, body = call("GET", f"/api/memories?project={team_id}", "sam")
+must(status == 200 and any(f.get("path") == "README.md" for f in (body or {}).get("files") or []),
+     f"sam team book → {status} {body}")
+
+status, _ = call("POST", f"/api/projects/{private_id}/members", "ada", {"user_id": "user_sam", "role": "member"})
+must(status == 204, f"invite sam → {status}")
+status, sam_list = call("GET", "/api/sessions", "sam")
+sam_ids = {row["session_id"] for row in sam_list}
+must("sess-private" in sam_ids, f"sam should see private after invite: {sam_ids}")
+status, _ = call("GET", "/api/sessions/sess-private", "sam")
+must(status == 200, f"sam get private after invite → {status}")
+status, body = call("GET", f"/api/memories?project={private_id}", "sam")
+must(status == 200, f"sam private book after invite → {status} {body}")
+
+print("host project ACL ok")
+PY
+}
+
+# Optional: two CADRI_HOME identities inside a running Tart VM exercising the plugin CLI.
+check_projects_vm() {
+  current_ip
+  say "VM CLI: two CADRI_HOME users against the same engine"
+  vm_env "set -e
+    mkdir -p ~/work/team-repo ~/work/private-repo
+    git -C ~/work/team-repo init -q
+    git -C ~/work/team-repo remote add origin https://example.com/cadri-vm-team.git 2>/dev/null || true
+    git -C ~/work/private-repo init -q
+    git -C ~/work/private-repo remote add origin https://example.com/cadri-vm-private.git 2>/dev/null || true
+    rm -rf ~/.cadri-ada ~/.cadri-sam
+    CADRI_HOME=\$HOME/.cadri-ada CADRI_API_TOKEN=ada cadri init --local --url http://$HOST:$ENGINE_PORT >/dev/null
+    CADRI_HOME=\$HOME/.cadri-sam CADRI_API_TOKEN=sam cadri init --local --url http://$HOST:$ENGINE_PORT >/dev/null
+    out=\$(cd ~/work/team-repo && CADRI_HOME=\$HOME/.cadri-ada CADRI_API_TOKEN=ada cadri project link --create --name vm-team --visibility team)
+    echo \"\$out\"
+    team_id=\$(printf '%s\n' \"\$out\" | sed -n 's/^created \\([^ ]*\\).*/\\1/p')
+    [ -n \"\$team_id\" ]
+    out=\$(cd ~/work/private-repo && CADRI_HOME=\$HOME/.cadri-ada CADRI_API_TOKEN=ada cadri project link --create --name vm-private --visibility private)
+    echo \"\$out\"
+    private_id=\$(printf '%s\n' \"\$out\" | sed -n 's/^created \\([^ ]*\\).*/\\1/p')
+    [ -n \"\$private_id\" ]
+    # Sam lists remotes: team project visible, private not (until invited — covered on host).
+    remote=\$(CADRI_HOME=\$HOME/.cadri-sam CADRI_API_TOKEN=sam cadri project list)
+    echo \"\$remote\"
+    printf '%s\n' \"\$remote\" | grep -q vm-team
+    if printf '%s\n' \"\$remote\" | grep -q vm-private; then
+      echo 'sam unexpectedly saw private project in list' >&2
+      exit 1
+    fi
+    echo 'vm project CLI ok'
+  "
+}
+
+projects() {
+  # Host ACL always runs. VM CLI runs only when cadri-e2e is already up (use
+  # `up`/`resume` first). Engine teardown on exit so the port is not left held.
+  trap teardown EXIT
+  trap 'exit 130' INT TERM
+  say "Engine for project ACL (CADRI_TEST_HEADER_AUTH, fresh data)"
+  engine
+  check_projects_host
+  if vm_running; then
+    # Bridge address for cadri init inside the guest.
+    IP="$(tart ip "$VM")"
+    HOST="${IP%.*}.1"
+    check_projects_vm
+  else
+    say "VM $VM not running; skipped plugin CLI check (host ACL passed). Boot with: $0 up"
+  fi
+  say "projects check passed"
 }
 
 case "${1:-}" in
@@ -198,7 +395,8 @@ case "${1:-}" in
   sync) sync_tree ;;
   up) up ;;
   resume) resume ;;
+  projects) projects ;;
   ssh) shift; current_ip; if [[ $# -gt 0 ]]; then vm_env "$*"; else vm_tty; fi ;;
   stop) tart stop "$VM" 2>/dev/null || true; lsof -ti "tcp:$ENGINE_PORT" | xargs kill 2>/dev/null || true; pkill -f "http.server $FILE_PORT" || true ;;
-  *) sed -n '2,12p' "$0"; exit 2 ;;
+  *) sed -n '2,14p' "$0"; exit 2 ;;
 esac

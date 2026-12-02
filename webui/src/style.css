@@ -440,6 +440,86 @@ h1 {
   width: min(560px, 100%);
 }
 
+.panel.briefing-panel {
+  width: min(780px, 100%);
+  padding: 40px 44px;
+}
+
+.briefing-panel h1 {
+  margin-bottom: 18px;
+}
+
+.briefing-kicker {
+  margin: 0 0 14px;
+  font-family: var(--px);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: lowercase;
+  color: var(--pink);
+}
+
+.briefing-body {
+  margin: 0 0 22px;
+  max-width: none;
+  color: var(--ink);
+  font-size: 15px;
+  line-height: 1.55;
+}
+
+.briefing-beats {
+  margin: 0 0 28px;
+  padding: 0 0 0 1.25rem;
+  color: var(--mute);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.briefing-beats li + li {
+  margin-top: 12px;
+}
+
+.briefing-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.briefing-dots {
+  display: flex;
+  gap: 6px;
+}
+
+.briefing-dot {
+  width: 8px;
+  height: 8px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+}
+
+.briefing-dot.is-active {
+  background: var(--ink);
+  border-color: var(--ink);
+}
+
+.briefing-fine {
+  margin: 24px 0 0;
+  color: var(--mute);
+  font-size: 12.5px;
+}
+
+.briefing-fine a {
+  color: var(--mute);
+}
+
+.briefing-fine a:hover {
+  color: var(--ink);
+}
+
 .panel h1 {
   margin-bottom: 12px;
 }

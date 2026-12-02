@@ -58,7 +58,7 @@ function explainer(scope: MemoryScope, phase: EmptyPhase, flow: EmptyFlow): stri
       "",
       "Cadri builds memories from your agents' sessions, and none have arrived yet.",
       "",
-      "Paste this prompt into Claude Code, Cursor, Codex, or OpenCode. Your agent installs Cadri, signs this machine in, uploads recent sessions, and then writes your first memories. Seeding usually takes several minutes.",
+      "Paste this prompt into Claude Code, Cursor, Codex, or OpenCode. Your agent installs Cadri, signs this machine in, asks which projects to link, uploads those sessions, and then writes your first memories. Seeding usually takes several minutes.",
     ].join("\n");
   }
   if (phase === "seeding") {
@@ -87,7 +87,7 @@ function joinExplainer(phase: EmptyPhase): string {
       "",
       "This team already has a memory book. Your sessions are not here yet.",
       "",
-      "Paste this prompt into Claude Code, Cursor, Codex, or OpenCode. Your agent installs Cadri, signs this machine in, uploads your recent sessions, and revises the shared book from what those sessions know. Your personal book starts empty. This usually takes several minutes.",
+      "Paste this prompt into Claude Code, Cursor, Codex, or OpenCode. Your agent installs Cadri, signs this machine in, asks which projects to link, uploads those sessions, and revises the shared books. Your personal book starts empty. This usually takes several minutes.",
     ].join("\n");
   }
   if (phase === "seeding") {

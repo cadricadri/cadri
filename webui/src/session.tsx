@@ -17,6 +17,7 @@ import {
   saveToken,
   type AuthMode,
 } from "./auth";
+import { briefingSeen, markBriefingSeen, TrustBriefing } from "./briefing";
 import type { InviteResult, Me, OrgResult } from "./ee/workos";
 import { CopyButton, INSTALL_DOCS_URL, INSTALL_PROMPT, JOIN_DOCS_URL, JOIN_PROMPT } from "./install";
 import { countMySessions, hasTopicFile, onboardingDecision, sessionsReady } from "./onboarding";
@@ -30,6 +31,7 @@ type Gate =
   | { kind: "loading" }
   | { kind: "token"; message: string }
   | { kind: "redirecting" }
+  | { kind: "briefing"; next: "organization" | "install"; mode: AuthMode; me: Me | null; flow: "install" | "join" }
   | { kind: "organization" }
   | { kind: "install"; mode: AuthMode; me: Me | null; flow: "install" | "join" }
   | { kind: "error"; message: string }
@@ -85,6 +87,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let cancelled = false;
     void (async () => {
+      // Local/preview: open the trust walkthrough without WorkOS.
+      if (new URLSearchParams(location.search).get("briefing") === "1") {
+        setGate({
+          kind: "briefing",
+          next: "install",
+          mode: "none",
+          me: null,
+          flow: "install",
+        });
+        return;
+      }
       const mode = await fetchAuthMode();
       if (cancelled) {
         return;
@@ -117,6 +130,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (result.kind === "no_organization") {
+        if (!briefingSeen()) {
+          setGate({
+            kind: "briefing",
+            next: "organization",
+            mode: "workos",
+            me: null,
+            flow: "install",
+          });
+          return;
+        }
         setGate({ kind: "organization" });
         return;
       }
@@ -133,13 +156,28 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         }
         if (flow === "ready") {
           markInstallSkipped();
+          markBriefingSeen();
           setGate({ kind: "app", mode: "workos", me });
+          return;
+        }
+        if (!briefingSeen()) {
+          setGate({ kind: "briefing", next: "install", mode: "workos", me, flow });
           return;
         }
         setGate({ kind: "install", mode: "workos", me, flow });
         return;
       }
       if (!installSkipped()) {
+        if (!briefingSeen()) {
+          setGate({
+            kind: "briefing",
+            next: "install",
+            mode: "workos",
+            me,
+            flow: "install",
+          });
+          return;
+        }
         setGate({ kind: "install", mode: "workos", me, flow: "install" });
         return;
       }
@@ -228,6 +266,26 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           saveToken(value);
           modeRef.current = "token";
           setGate({ kind: "app", mode: "token", me: null });
+        }}
+      />
+    );
+  }
+  if (gate.kind === "briefing") {
+    return (
+      <TrustBriefing
+        onDone={() => {
+          if (new URLSearchParams(location.search).get("briefing") === "1") {
+            const url = new URL(location.href);
+            url.searchParams.delete("briefing");
+            history.replaceState(null, "", url.pathname + url.search + url.hash);
+            setGate({ kind: "app", mode: "none", me: null });
+            return;
+          }
+          if (gate.next === "organization") {
+            setGate({ kind: "organization" });
+            return;
+          }
+          setGate({ kind: "install", mode: gate.mode, me: gate.me, flow: gate.flow });
         }}
       />
     );
@@ -383,8 +441,8 @@ function InstallGate({
         <h1>{joining ? `Join ${team}` : "Connect your coding agents"}</h1>
         <p className="hint">
           {joining
-            ? `${team} already has a memory book. Paste this prompt into Claude Code, Cursor, Codex, or OpenCode. Your agent installs Cadri, signs this machine in, uploads your recent sessions, and revises the shared book from what those sessions know. Your personal book starts empty. This usually takes several minutes, and longer when the book is large. This page opens Cadri as soon as your sessions arrive, while that revision continues. Edit the prompt to use a smaller window.`
-            : "Paste this prompt into Claude Code, Cursor, Codex, or OpenCode. Your agent installs Cadri, signs this machine in, and uploads recent sessions. Seeding memory from those sessions usually takes several minutes. This page opens Cadri as soon as your sessions arrive, while seeding continues. Edit the prompt to use a smaller window."}
+            ? `${team} already has memory. Paste this prompt into Claude Code, Cursor, Codex, or OpenCode. Your agent installs Cadri, signs this machine in, asks which projects (repos) to link, uploads your sessions for those projects, and revises the shared books. Your personal book starts empty. This usually takes several minutes, and longer when the book is large. This page opens as soon as your sessions arrive. Edit the prompt to use a smaller window.`
+            : "Paste this prompt into Claude Code, Cursor, Codex, or OpenCode. Your agent installs Cadri, signs this machine in, asks which projects (repos) to link, and uploads those sessions. Seeding usually takes several minutes. This page opens as soon as your sessions arrive, while seeding continues. Edit the prompt to use a smaller window."}
         </p>
         <pre className="install-prompt">{prompt}</pre>
         <div className="form-actions">
@@ -459,12 +517,12 @@ function OrganizationGate({ onSubmit }: { onSubmit: (name: string) => Promise<Or
   return (
     <main className="gate">
       <form className="panel" onSubmit={submit}>
-        <h1>Name your team to open Cadri.</h1>
+        <h1>Name your team.</h1>
         <p className="hint">
-          Name the team this account belongs to. Sessions are shared with that team. Someone
-          joins this team only when they accept an email invite. Signing up without an invite starts
-          a separate team. The team includes a 30-day trial. After that, Cadri is billed monthly
-          for each active member.
+          This is the Cadri team for your account — billing, invites, and the projects you link
+          next. A team can hold many repos; team memory is per project, personal memory follows
+          you. People join only by email invite. Signing up without an invite starts a separate
+          team. Includes a 30-day trial, then monthly billing per active member.
         </p>
         <label className="field" htmlFor="org-name">
           Team name
