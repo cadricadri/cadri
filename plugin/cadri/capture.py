@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import auth, canvases, projects
 from .discover import cursor, opencode
+from .files import read_utf8
 from .upload import post_session
 
 HARNESSES = ("claude_code", "cursor", "codex", "opencode")
@@ -31,7 +32,7 @@ def read_file(path: str | None) -> str:
     if not path:
         return ""
     try:
-        return Path(path).read_text(encoding="utf-8", errors="replace")
+        return read_utf8(Path(path))
     except OSError:
         return ""
 

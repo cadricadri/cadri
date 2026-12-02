@@ -149,6 +149,63 @@ def suggested_name(path: str | Path) -> str:
     return Path(path).name or "project"
 
 
+def create_and_bind(
+    base: str,
+    toplevel: Path,
+    *,
+    name: str | None = None,
+    visibility: str = "team",
+) -> tuple[str, str]:
+    """POST /api/projects and record the local binding. Returns (project_id, name)."""
+    import urllib.request
+
+    remote = git_remote(toplevel)
+    display = name or suggested_name(toplevel)
+    payload: dict = {"name": display, "visibility": visibility}
+    if remote:
+        payload["git_remote"] = remote
+    request = urllib.request.Request(
+        f"{base}/api/projects",
+        data=json.dumps(payload).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            **auth.auth_headers(base),
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        created = json.loads(response.read() or b"{}")
+    if not isinstance(created, dict) or not created.get("project_id"):
+        raise RuntimeError("server did not return a project_id")
+    project_id = str(created["project_id"])
+    display = str(created.get("name") or display)
+    me: dict = {}
+    try:
+        me_req = urllib.request.Request(
+            f"{base}/api/me",
+            headers={"Accept": "application/json", **auth.auth_headers(base)},
+            method="GET",
+        )
+        with urllib.request.urlopen(me_req, timeout=15) as response:
+            me = json.loads(response.read() or b"{}")
+    except Exception:
+        me = {}
+    upsert_binding(
+        {
+            "project_id": project_id,
+            "name": display,
+            "git_remote": remote,
+            "git_root": str(toplevel.resolve()),
+            "url": base,
+            "org_id": me.get("org_id"),
+            "user_id": me.get("user_id") or auth.resolve_account_id(base),
+        }
+    )
+    clear_unbound_skip(toplevel, remote)
+    return project_id, display
+
+
 def sessions_matching_root(
     refs: list[SessionRef],
     root: Path,

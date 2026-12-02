@@ -419,7 +419,12 @@ def install_cursor(home: Path) -> str:
     target = cursor_plugin_dir(home)
     build("cursor", target)
     note = permissions.set_cursor(home, install=True)
-    return f"Cursor: plugin at {target} (reload Cursor to load it){note}"
+    # Desktop Cursor sign-in does not authorize the `agent` CLI used for scripted turns.
+    return (
+        f"Cursor: plugin at {target} (reload Cursor to load it){note}; "
+        "`agent` CLI auth is separate from the desktop app — run `agent login` or set "
+        "CURSOR_API_KEY before scripted `agent -p` turns"
+    )
 
 
 def uninstall_cursor(home: Path) -> bool:

@@ -446,6 +446,40 @@ class CodexInstallTests(InstallTestCase):
     def test_backfill_ids_match_hook_session_ids(self):
         path = Path("rollout-2026-11-05T10-00-00-0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.jsonl")
         self.assertEqual(codex.thread_id(path), "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")
+        zst = Path("rollout-2026-11-05T10-00-00-0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b.jsonl.zst")
+        self.assertEqual(codex.thread_id(zst), "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")
+
+    def test_discover_reads_zstd_compressed_rollouts(self):
+        import zstandard
+
+        day = self.home / ".codex" / "sessions" / "2026" / "11" / "22"
+        day.mkdir(parents=True)
+        tid = "01a205ab-79e7-7192-a5fa-8c68e337872a"
+        body = (
+            '{"cwd":"/Users/admin/todo-list","type":"session_meta"}\n'
+            '{"role":"user","content":"remember due dates"}\n'
+        ).encode()
+        path = day / f"rollout-2026-11-22T23-50-53-{tid}.jsonl.zst"
+        path.write_bytes(zstandard.ZstdCompressor().compress(body))
+        [ref] = codex.list_sessions(self.home)
+        self.assertEqual(ref.thread_id, tid)
+        self.assertEqual(ref.path, path)
+        text = codex.read_rollout(path)
+        self.assertIn("remember due dates", text)
+        self.assertIn("/Users/admin/todo-list", text)
+
+    def test_discover_prefers_plain_jsonl_when_both_exist(self):
+        import zstandard
+
+        day = self.home / ".codex" / "sessions" / "2026" / "11" / "22"
+        day.mkdir(parents=True)
+        tid = "01a205ab-79e7-7192-a5fa-8c68e337872a"
+        plain = day / f"rollout-2026-11-22T23-50-53-{tid}.jsonl"
+        zst = day / f"rollout-2026-11-22T23-50-53-{tid}.jsonl.zst"
+        plain.write_text('{"role":"user"}\n', encoding="utf-8")
+        zst.write_bytes(zstandard.ZstdCompressor().compress(b'{"role":"user"}\n'))
+        [ref] = codex.list_sessions(self.home)
+        self.assertEqual(ref.path, plain)
 
 
 class OpenCodeInstallTests(InstallTestCase):

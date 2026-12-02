@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Run a command inside a Tart guest over SSH. Use this for localhost-in-VM Cadri
+# (install-local / engine on the guest). Host curl to 127.0.0.1:8080 is THIS Mac's
+# Cadri, not the guest's — always go through this helper when checking the VM.
+#
+#   plugin/scripts/vm-guest cadri-local -- cadri memory status
+#   plugin/scripts/vm-guest cadri-local -- curl -fsS http://127.0.0.1:8080/api/sessions
+#   plugin/scripts/vm-guest cadri-local                 # interactive shell
+#
+# SSH key defaults to ~/.cache/cadri-vm/id_ed25519 (same as vm-e2e).
+set -euo pipefail
+
+die() { printf 'vm-guest: %s\n' "$*" >&2; exit 1; }
+command -v tart >/dev/null || die "install Tart first: https://tart.run"
+
+STATE="${CADRI_VM_STATE:-$HOME/.cache/cadri-vm}"
+KEY="${CADRI_VM_KEY:-$STATE/id_ed25519}"
+ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=8)
+
+[[ $# -ge 1 ]] || die "usage: $0 <vm-name> [-- <command...>]"
+VM="$1"
+shift
+if [[ $# -gt 0 && "$1" == "--" ]]; then
+  shift
+fi
+
+tart list 2>/dev/null | grep -E "^local +$VM +.*running" >/dev/null \
+  || die "$VM is not running (tart list)"
+[[ -f "$KEY" ]] || die "missing SSH key $KEY (run plugin/scripts/vm-e2e prepare once)"
+
+IP="$(tart ip --wait 60 "$VM")" || die "tart ip timed out for $VM"
+# Claude/Cursor CLI secrets live in the login keychain; unlock for non-interactive SSH.
+UNLOCK='security unlock-keychain -p admin login.keychain >/dev/null 2>&1 || true'
+ENV="export PATH=\$HOME/.cadri/bin:\$HOME/.local/bin:\$HOME/.opencode/bin:\$PATH"
+
+if [[ $# -eq 0 ]]; then
+  exec ssh -t -i "$KEY" "${ssh_opts[@]}" "admin@$IP"
+fi
+
+# Quote each arg so cadri / curl invocations survive the remote shell.
+remote=$(printf '%q ' "$@")
+exec ssh -i "$KEY" "${ssh_opts[@]}" "admin@$IP" "$UNLOCK; $ENV; $remote"

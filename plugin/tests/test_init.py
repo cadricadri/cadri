@@ -136,6 +136,7 @@ class InitTests(InitHarness, BooksTestCase):
         self.assertIn("Agents on this machine: Claude Code, Cursor", out)
         self.assertIn("Claude Code: hooks in", out)
         self.assertIn("Cursor: plugin at", out)
+        self.assertIn("agent login", out)
         self.assertIn("Uploading 1 sessions", out)
         self.assertIn("uploaded 1 sessions", out)
         self.assertIn("Claude Code 1", out)
@@ -159,6 +160,30 @@ class InitTests(InitHarness, BooksTestCase):
         self.assertIn("hello from the session", upload["body"]["content"])
         cloned = bk.Book(self.server.url, "org1", "u1", "team", project_id=self.project_id)
         self.assertTrue((cloned.path / "MEMORY.md").is_file())
+
+
+class LocalInitCreatesProject(InitHarness, BooksTestCase):
+    def setUp(self):
+        super().setUp()
+        # Drop the fixture binding so local init must create one.
+        projects.save_bindings([])
+        self.server.respond(
+            "/api/projects",
+            (201, {"project_id": "proj_local_auto", "name": "repo", "visibility": "team"}),
+        )
+
+    def test_local_init_creates_and_links_a_project_when_unbound(self):
+        code, out, err = self.init()
+        self.assertEqual(code, 0, err or out)
+        self.assertIn("Local init: created project proj_local_auto", out)
+        self.assertIn("linked", out)
+        self.assertIn("Memory: cloned", out)
+        binding = projects.resolve_from_cwd(self.work, url=self.server.url)
+        self.assertIsNotNone(binding)
+        self.assertEqual(binding["project_id"], "proj_local_auto")
+        posts = self.server.requests_to("/api/projects")
+        self.assertTrue(posts)
+        self.assertEqual(posts[0]["body"]["visibility"], "team")
 
 
 class InitJoinsAnExistingBook(InitHarness, BooksTestCase):

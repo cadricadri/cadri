@@ -7,6 +7,7 @@
 #
 # Uploads go to a stand-in Cadri server on this Mac. The VM stays up afterwards as
 # cadri-test: ssh admin@$(tart ip cadri-test) (password admin); tart stop cadri-test.
+# Host curl to 127.0.0.1 is THIS Mac — for guest-local Cadri use plugin/scripts/vm-guest.
 set -euo pipefail
 
 IMAGE="ghcr.io/cirruslabs/macos-tahoe-vanilla:latest"

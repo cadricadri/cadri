@@ -12,7 +12,7 @@ import webbrowser
 from pathlib import Path
 
 from . import auth
-from .discover import cursor, detected_harnesses, discover_all
+from .discover import codex, cursor, detected_harnesses, discover_all
 from .discover.opencode import export_session_json
 from .discover.repos import (
     choose_repo,
@@ -154,6 +154,8 @@ def read_session_content(ref: SessionRef) -> str:
     if ref.harness == "opencode":
         return export_session_json(ref.path, ref.thread_id)
     try:
+        if ref.harness == "codex":
+            return codex.read_rollout(ref.path)
         return ref.path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         raise CliError(f"could not read {ref.path}: {exc}") from exc
@@ -382,6 +384,22 @@ def cmd_init(args: argparse.Namespace) -> int:
     cwd_root = git_toplevel(Path.cwd())
     project_id = None
     if cwd_root is not None:
+        binding = project_mod.resolve_from_cwd(cwd_root, url=base)
+        if binding and isinstance(binding.get("project_id"), str):
+            project_id = binding["project_id"]
+        elif args.local:
+            # Localhost has no multi-user visibility choice yet; bind this tree so
+            # team memory can clone in the same init (hosted init still asks).
+            try:
+                project_id, created_name = project_mod.create_and_bind(
+                    base, cwd_root, visibility="team"
+                )
+            except Exception as exc:
+                raise CliError(f"could not create a local project for {cwd_root}: {exc}") from exc
+            print(
+                f"Local init: created project {project_id} ({created_name}, visibility=team) "
+                f"and linked {cwd_root}"
+            )
         matching = project_mod.sessions_matching_root(chosen, cwd_root)
         if matching:
             print(
@@ -389,9 +407,6 @@ def cmd_init(args: argparse.Namespace) -> int:
                 f"for this project ({cwd_root})."
             )
             chosen = matching
-        binding = project_mod.resolve_from_cwd(cwd_root, url=base)
-        if binding and isinstance(binding.get("project_id"), str):
-            project_id = binding["project_id"]
     print(
         f"Uploading {len(chosen)} sessions "
         f"({in_window} in the last {SEED_DAYS} days, {newest} most recent) to {base}…"
@@ -593,59 +608,43 @@ def cmd_project(args: argparse.Namespace) -> int:
     name = args.name or project_mod.suggested_name(toplevel)
     project_id = args.project_id
     if args.create:
-        payload = {"name": name, "visibility": args.visibility}
-        if remote:
-            payload["git_remote"] = remote
-        import urllib.request
-
-        request = urllib.request.Request(
-            f"{base}/api/projects",
-            data=json.dumps(payload).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                **auth.auth_headers(base),
-            },
-            method="POST",
-        )
         try:
-            with urllib.request.urlopen(request, timeout=15) as response:
-                created = json.loads(response.read() or b"{}")
+            project_id, name = project_mod.create_and_bind(
+                base, toplevel, name=name, visibility=args.visibility
+            )
         except Exception as exc:
             raise CliError(f"could not create project: {exc}") from exc
-        if not isinstance(created, dict) or not created.get("project_id"):
-            raise CliError("server did not return a project_id")
-        project_id = created["project_id"]
-        name = created.get("name") or name
-        print(f"created {project_id} ({name}, visibility={created.get('visibility')})")
-    if not project_id:
-        raise CliError("pass --project-id or --create")
-    me = {}
-    try:
-        import urllib.request
-
-        request = urllib.request.Request(
-            f"{base}/api/me",
-            headers={"Accept": "application/json", **auth.auth_headers(base)},
-            method="GET",
-        )
-        with urllib.request.urlopen(request, timeout=15) as response:
-            me = json.loads(response.read() or b"{}")
-    except Exception:
+        print(f"created {project_id} ({name}, visibility={args.visibility})")
+        print(f"linked {toplevel} -> {project_id}")
+    else:
+        if not project_id:
+            raise CliError("pass --project-id or --create")
         me = {}
-    project_mod.upsert_binding(
-        {
-            "project_id": project_id,
-            "name": name,
-            "git_remote": remote,
-            "git_root": str(toplevel.resolve()),
-            "url": base,
-            "org_id": me.get("org_id"),
-            "user_id": me.get("user_id") or auth.resolve_account_id(base),
-        }
-    )
-    project_mod.clear_unbound_skip(toplevel, remote)
-    print(f"linked {toplevel} -> {project_id}")
+        try:
+            import urllib.request
+
+            request = urllib.request.Request(
+                f"{base}/api/me",
+                headers={"Accept": "application/json", **auth.auth_headers(base)},
+                method="GET",
+            )
+            with urllib.request.urlopen(request, timeout=15) as response:
+                me = json.loads(response.read() or b"{}")
+        except Exception:
+            me = {}
+        project_mod.upsert_binding(
+            {
+                "project_id": project_id,
+                "name": name,
+                "git_remote": remote,
+                "git_root": str(toplevel.resolve()),
+                "url": base,
+                "org_id": me.get("org_id"),
+                "user_id": me.get("user_id") or auth.resolve_account_id(base),
+            }
+        )
+        project_mod.clear_unbound_skip(toplevel, remote)
+        print(f"linked {toplevel} -> {project_id}")
     matching = project_mod.sessions_matching_root(
         select_seed_sessions(discover_all(), time.time(), SEED_DAYS, SEED_LIMIT)[0],
         toplevel,

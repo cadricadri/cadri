@@ -203,24 +203,28 @@ def _consume(directory: Path, rest: str) -> list[Path]:
 
 def _cwd_from_jsonl(path: Path, *, max_lines: int = 40) -> Path | None:
     try:
-        handle = path.open(encoding="utf-8", errors="replace")
+        if path.name.endswith(".zst"):
+            from . import codex
+
+            text = codex.read_rollout(path)
+        else:
+            text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    with handle:
-        for index, line in enumerate(handle):
-            if index >= max_lines:
-                break
-            if len(line) > 262144:
-                continue
-            if not any(token in line for token in ('"cwd"', '"directory"', '"workspaceRoot"')):
-                continue
-            try:
-                value = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            found = _find_cwd(value)
-            if found:
-                return Path(found)
+    for index, line in enumerate(text.splitlines()):
+        if index >= max_lines:
+            break
+        if len(line) > 262144:
+            continue
+        if not any(token in line for token in ('"cwd"', '"directory"', '"workspaceRoot"')):
+            continue
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        found = _find_cwd(value)
+        if found:
+            return Path(found)
     return None
 
 

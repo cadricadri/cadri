@@ -14,6 +14,10 @@
 # The engine runs with CADRI_TEST_HEADER_AUTH on this Mac (Bearer ada/sam → distinct
 # identities). The VM reaches it at the bridge address with CADRI_API_TOKEN=ada by default.
 # Agents still need their own sign-in inside the VM (see `up`/`resume` output).
+#
+# Host vs guest: this script's engine is on THIS Mac (`http://127.0.0.1:$ENGINE_PORT`).
+# For install-local / guest-local engine testing, never curl the host's :8080 — use
+# `plugin/scripts/vm-guest <vm> -- <cmd>` so Cadri and health checks run inside the VM.
 set -euo pipefail
 
 RAW="cadri-raw"

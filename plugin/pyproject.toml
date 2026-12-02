@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "Cadri: shared team and personal memory for coding agents"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = [
+    "zstandard>=0.22",
+]
 
 [build-system]
 requires = ["hatchling"]
