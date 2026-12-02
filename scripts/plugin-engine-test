@@ -4,11 +4,14 @@
 set -euo pipefail
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-bin="$root/engine/target/debug/cadri-engine"
-if [[ ! -x "$bin" ]]; then
-  echo "building cadri-engine"
-  (cd "$root/engine" && cargo build --bin cadri-engine)
-fi
+# Always rebuild into this checkout's target dir. Cursor sandboxes often set
+# CARGO_TARGET_DIR elsewhere; a stale engine/target/debug binary then returns
+# 404 on /api/projects while cargo claims "Finished".
+target="$root/engine/target"
+bin="$target/debug/cadri-engine"
+echo "building cadri-engine"
+(cd "$root/engine" && CARGO_TARGET_DIR="$target" cargo build --bin cadri-engine)
+[[ -x "$bin" ]] || { echo "cadri-engine missing after build: $bin" >&2; exit 1; }
 
 port=18412
 dir=$(mktemp -d)

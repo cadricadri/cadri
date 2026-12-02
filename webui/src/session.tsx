@@ -98,6 +98,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         });
         return;
       }
+      if (new URLSearchParams(location.search).get("install") === "1") {
+        setGate({ kind: "install", mode: "none", me: null, flow: "install" });
+        return;
+      }
       const mode = await fetchAuthMode();
       if (cancelled) {
         return;
@@ -312,16 +316,23 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     );
   }
   if (gate.kind === "install") {
+    const previewInstall = new URLSearchParams(location.search).get("install") === "1";
     return (
       <InstallGate
         flow={gate.flow}
         orgName={gate.me?.org_name ?? null}
         userId={gate.me?.user_id ?? null}
         onReady={() => {
+          if (previewInstall) {
+            return;
+          }
           markInstallSkipped();
           window.location.assign("/sessions");
         }}
         onSkip={() => {
+          if (previewInstall) {
+            return;
+          }
           markInstallSkipped();
           window.location.assign("/sessions");
         }}

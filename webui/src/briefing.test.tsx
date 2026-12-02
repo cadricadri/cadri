@@ -18,7 +18,7 @@ describe("trust briefing", () => {
       fireEvent.click(screen.getByRole("button", { name: "Next" }));
       expect(screen.getByRole("heading", { name: BRIEFING_STEPS[i].title })).toBeTruthy();
     }
-    expect(screen.getByRole("button", { name: "Sounds good — continue" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sounds good - Show me commands" })).toBeTruthy();
   });
 
   it("remembers that the briefing was seen", () => {
