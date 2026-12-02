@@ -97,49 +97,59 @@ export function TrustBriefing({ onDone }: { onDone: () => void }) {
           ))}
         </ul>
         <div className="briefing-nav">
-          <div className="briefing-dots" aria-label={`Step ${index + 1} of ${BRIEFING_STEPS.length}`}>
-            {BRIEFING_STEPS.map((entry, i) => (
-              <button
-                key={entry.kicker}
-                type="button"
-                className={i === index ? "briefing-dot is-active" : "briefing-dot"}
-                aria-label={`Go to step ${i + 1}: ${entry.kicker}`}
-                aria-current={i === index ? "step" : undefined}
-                onClick={() => setIndex(i)}
-              />
-            ))}
-          </div>
-          <div className="form-actions">
-            {index > 0 ? (
-              <button className="btn ghost" type="button" onClick={() => setIndex(index - 1)}>
-                Back
-              </button>
-            ) : (
-              <button className="btn ghost" type="button" onClick={finish}>
-                Skip
-              </button>
-            )}
-            {last ? (
-              <button className="btn" type="button" onClick={finish}>
-                Sounds good — continue
-              </button>
-            ) : (
-              <button className="btn" type="button" onClick={() => setIndex(index + 1)}>
-                Next
-              </button>
-            )}
+          <p className="briefing-fine">
+            Still curious?{" "}
+            <a href="https://cadri.io/privacy" target="_blank" rel="noreferrer">
+              Privacy
+            </a>
+            {" · "}
+            <a href="https://cadri.io/docs/installation" target="_blank" rel="noreferrer">
+              Install docs
+            </a>
+          </p>
+          <div className="briefing-controls">
+            <div className="form-actions">
+              {index > 0 ? (
+                <button className="btn ghost" type="button" onClick={() => setIndex(index - 1)}>
+                  Back
+                </button>
+              ) : (
+                <button className="btn ghost" type="button" onClick={finish}>
+                  Skip
+                </button>
+              )}
+              {last ? (
+                <button className="btn" type="button" onClick={finish}>
+                  Sounds good - Show me commands
+                </button>
+              ) : (
+                <button className="btn" type="button" onClick={() => setIndex(index + 1)}>
+                  Next
+                </button>
+              )}
+            </div>
+            <div className="briefing-progress">
+              <span className="briefing-count" aria-hidden="true">
+                {index + 1}/{BRIEFING_STEPS.length}
+              </span>
+              <div
+                className="briefing-dots"
+                aria-label={`Step ${index + 1} of ${BRIEFING_STEPS.length}`}
+              >
+                {BRIEFING_STEPS.map((entry, i) => (
+                  <button
+                    key={entry.kicker}
+                    type="button"
+                    className={i === index ? "briefing-dot is-active" : "briefing-dot"}
+                    aria-label={`Go to step ${i + 1}: ${entry.kicker}`}
+                    aria-current={i === index ? "step" : undefined}
+                    onClick={() => setIndex(i)}
+                  />
+                ))}
+              </div>
+            </div>
           </div>
         </div>
-        <p className="briefing-fine">
-          Still curious?{" "}
-          <a href="https://cadri.io/privacy" target="_blank" rel="noreferrer">
-            Privacy
-          </a>
-          {" · "}
-          <a href="https://cadri.io/docs/installation" target="_blank" rel="noreferrer">
-            Install docs
-          </a>
-        </p>
       </div>
     </main>
   );
