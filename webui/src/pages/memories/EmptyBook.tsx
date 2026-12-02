@@ -30,10 +30,10 @@ export function EmptyBook({
     <div className="memory-file">
       <div className="memory-slug">
         <p className="memory-crumb">
-          <span aria-current="page">INITIALIZING.md</span>
+          <span aria-current="page">MEMORY.md</span>
         </p>
       </div>
-      <section className="memory-preview memory-onboarding" aria-label="INITIALIZING.md">
+      <section className="memory-preview memory-onboarding" aria-label="MEMORY.md">
         <ReactMarkdown remarkPlugins={[remarkGfm]}>{installExplainer(scope, phase, flow)}</ReactMarkdown>
         <pre className="install-prompt">{prompt}</pre>
         <div className="form-actions">

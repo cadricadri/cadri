@@ -15,6 +15,7 @@ describe("empty memory book", () => {
   it("asks a new team to install and shows the install prompt", () => {
     render(<EmptyBook scope="team" phase="install" />);
     expect(screen.getByRole("heading", { name: INSTALL_TITLE })).toBeTruthy();
+    expect(screen.getByText("MEMORY.md", { selector: "[aria-current=page]" })).toBeTruthy();
     expect(prompt()).toBe(INSTALL_PROMPT);
     expect(screen.getByRole("link", { name: "Open install docs" }).getAttribute("href")).toContain(
       "/docs/installation",
@@ -29,6 +30,12 @@ describe("empty memory book", () => {
     expect(screen.getByRole("link", { name: "How joining works" }).getAttribute("href")).toContain(
       "/docs/joining",
     );
+  });
+
+  it("names an empty project book as project memories, not team memories", () => {
+    render(<EmptyBook scope="team" phase="empty" />);
+    expect(screen.getByRole("heading", { name: "No project memories yet" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "No team memories yet" })).toBeNull();
   });
 
   it("tells a seeded personal book to stay on the join skill", () => {

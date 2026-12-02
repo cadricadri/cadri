@@ -355,7 +355,10 @@ export default function Memories() {
     if (filePath && store.files.some((item) => item.path === filePath)) {
       return;
     }
-    const fallback = rootFile(store);
+    const fallback = defaultFilePath(store);
+    if (filePath === fallback) {
+      return;
+    }
     if (!fallback && !filePath) {
       return;
     }
@@ -363,7 +366,7 @@ export default function Memories() {
       (current) => {
         const next = new URLSearchParams(current);
         if (fallback) {
-          next.set("file", fallback.path);
+          next.set("file", fallback);
         } else {
           next.delete("file");
         }
@@ -662,10 +665,10 @@ export default function Memories() {
                   }
                 }}
               >
-                <span className="sr-only">Project team book</span>
+                <span className="sr-only">Project book</span>
                 <select
                   value={projectId ?? projects[0]?.project_id ?? ""}
-                  aria-label="Project team book"
+                  aria-label="Project book"
                   onChange={(event) => showProject(event.target.value)}
                 >
                   {projects.map((project) => (
@@ -719,7 +722,9 @@ export default function Memories() {
             <div className="memory-workspace">
               <FileTree
                 store={store}
-                activePath={awaitingFirstMemory ? null : (file?.path ?? null)}
+                activePath={
+                  awaitingFirstMemory ? defaultFilePath(store) : (file?.path ?? null)
+                }
                 narrow={narrow}
                 changesDisabled={editing || draftDirectory !== null}
                 onToggleNarrow={() => setNarrow((value) => !value)}
@@ -858,11 +863,16 @@ function pickFile(store: MemoryStore | null, requested: string | null): MemoryFi
   if (named) {
     return named;
   }
-  return rootFile(store) ?? null;
+  return rootFile(store);
+}
+
+/** Path the UI treats as selected when a book has no topic files yet. */
+function defaultFilePath(store: MemoryStore): string {
+  return rootFile(store)?.path ?? "MEMORY.md";
 }
 
 // Books seeded before the rename keep their root file as README.md.
-function rootFile(store: MemoryStore) {
+function rootFile(store: MemoryStore): MemoryFile | undefined {
   return (
     store.files.find((item) => item.path === "MEMORY.md") ??
     store.files.find((item) => item.path === "README.md") ??

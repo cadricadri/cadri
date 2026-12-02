@@ -85,7 +85,7 @@ export default function CommitDiff() {
             <p className="commit-message">{detail.message || "Update memory"}</p>
             <div className="commit-meta">
               <AuthorMark author={detail.author} />
-              <span>{detail.book === "team" ? "Team book" : "Personal book"}</span>
+              <span>{detail.book === "team" ? "Project book" : "Personal book"}</span>
               <time dateTime={detail.at}>{when.format(new Date(detail.at))}</time>
               <code title={detail.id}>{detail.id}</code>
             </div>

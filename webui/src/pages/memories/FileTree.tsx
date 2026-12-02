@@ -401,7 +401,21 @@ export function FileTree({
             onCancel={() => setDraftParent(null)}
           />
         ) : null}
-        {tree.length === 0 && draftParent === null && !dragging ? <p className="tree-empty">No files yet</p> : null}
+        {tree.length === 0 && draftParent === null && !dragging ? (
+          <button
+            className={["tree-row", activePath === "MEMORY.md" ? "active" : ""].filter(Boolean).join(" ")}
+            type="button"
+            role="treeitem"
+            aria-level={1}
+            aria-current={activePath === "MEMORY.md" ? "page" : undefined}
+            title="MEMORY.md"
+            style={{ paddingLeft: 8 }}
+            onClick={() => onOpen("MEMORY.md")}
+          >
+            <FileGlyph />
+            <span className="tree-label">MEMORY.md</span>
+          </button>
+        ) : null}
         <TreeRows
           nodes={tree}
           depth={1}
