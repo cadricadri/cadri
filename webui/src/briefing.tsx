@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 
 export const BRIEFING_SKIP_KEY = "cadri.onboarding.briefing.seen";
+/** Survives a refresh on the Name-your-team form; clears when the tab closes. */
+export const BRIEFING_SESSION_KEY = "cadri.onboarding.briefing.session";
 
 export type BriefingStep = {
   kicker: string;
@@ -8,6 +10,8 @@ export type BriefingStep = {
   body: string;
   beats: string[];
 };
+
+export type BriefingFinishLabel = "commands" | "team";
 
 /** Short trust walkthrough before team naming / install. */
 export const BRIEFING_STEPS: BriefingStep[] = [
@@ -71,17 +75,56 @@ export function markBriefingSeen(): void {
   }
 }
 
-export function TrustBriefing({ onDone }: { onDone: () => void }) {
+export function clearBriefingSeen(): void {
+  try {
+    localStorage.removeItem(BRIEFING_SKIP_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+export function briefingDoneThisSession(): boolean {
+  try {
+    return sessionStorage.getItem(BRIEFING_SESSION_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function markBriefingDoneThisSession(): void {
+  try {
+    sessionStorage.setItem(BRIEFING_SESSION_KEY, "1");
+  } catch {
+    /* ignore */
+  }
+}
+
+export function TrustBriefing({
+  onDone,
+  finishLabel = "commands",
+  persist = true,
+}: {
+  onDone: () => void;
+  /** Last-slide CTA: install commands vs naming a team. */
+  finishLabel?: BriefingFinishLabel;
+  /** When false (preview), do not write the durable localStorage skip. */
+  persist?: boolean;
+}) {
   const [index, setIndex] = useState(0);
   const step = BRIEFING_STEPS[index] ?? BRIEFING_STEPS[0];
   const last = index >= BRIEFING_STEPS.length - 1;
+  const doneLabel =
+    finishLabel === "team" ? "Sounds good — name your team" : "Sounds good - Show me commands";
 
   useEffect(() => {
     document.title = "Cadri · Before you install";
   }, []);
 
   function finish(): void {
-    markBriefingSeen();
+    markBriefingDoneThisSession();
+    if (persist) {
+      markBriefingSeen();
+    }
     onDone();
   }
 
@@ -120,7 +163,7 @@ export function TrustBriefing({ onDone }: { onDone: () => void }) {
               )}
               {last ? (
                 <button className="btn" type="button" onClick={finish}>
-                  Sounds good - Show me commands
+                  {doneLabel}
                 </button>
               ) : (
                 <button className="btn" type="button" onClick={() => setIndex(index + 1)}>

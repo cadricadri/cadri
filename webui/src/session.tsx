@@ -17,7 +17,13 @@ import {
   saveToken,
   type AuthMode,
 } from "./auth";
-import { briefingSeen, markBriefingSeen, TrustBriefing } from "./briefing";
+import {
+  briefingDoneThisSession,
+  briefingSeen,
+  clearBriefingSeen,
+  markBriefingSeen,
+  TrustBriefing,
+} from "./briefing";
 import type { InviteResult, Me, OrgResult } from "./ee/workos";
 import {
   CopyButton,
@@ -147,7 +153,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (result.kind === "no_organization") {
-        if (!briefingSeen()) {
+        // A prior preview/abandoned signup can leave briefing.seen set and skip the
+        // 4-slide carousel. Until they have a team, show it unless they finished it
+        // earlier in this same tab (so refresh on Name your team stays put).
+        if (!briefingDoneThisSession()) {
+          clearBriefingSeen();
           setGate({
             kind: "briefing",
             next: "organization",
@@ -299,8 +309,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     );
   }
   if (gate.kind === "briefing") {
+    const preview = new URLSearchParams(location.search).get("briefing") === "1" || gate.mode === "none";
     return (
       <TrustBriefing
+        finishLabel={gate.next === "organization" ? "team" : "commands"}
+        persist={!preview}
         onDone={() => {
           if (new URLSearchParams(location.search).get("briefing") === "1") {
             const url = new URL(location.href);
