@@ -281,7 +281,7 @@ pub fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
                 rename_transcripts_table(&transaction)?;
                 true
             }
-            5 | 6 | 7 => true,
+            5..=7 => true,
             _ => {
                 transaction.execute_batch(
                     "DROP TABLE IF EXISTS transcripts;
