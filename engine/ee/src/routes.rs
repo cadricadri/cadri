@@ -178,6 +178,7 @@ async fn callback(
         }
         WorkOsError::Unavailable => workos_unavailable(),
     })?;
+    let session = workos.bind_sole_organization(session).await?;
     if let Ok(claims) = workos.verify(&session.access_token, false).await {
         workos.note_signup(&claims.sub).await;
     }
@@ -429,6 +430,7 @@ async fn token_response(
     workos: &WorkOs,
     session: Session,
 ) -> Result<Json<TokenResponse>, ApiError> {
+    let session = workos.bind_sole_organization(session).await?;
     let claims = workos
         .verify(&session.access_token, false)
         .await

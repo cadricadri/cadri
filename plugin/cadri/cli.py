@@ -132,13 +132,19 @@ def cmd_account(args: argparse.Namespace) -> int:
 
 
 def ensure_auth(base: str, skip_login: bool) -> None:
-    if auth.check(base, timeout=5) in (auth.OK, auth.OFFLINE) or skip_login:
+    if auth.check(base, timeout=5) not in (auth.OK, auth.OFFLINE) and not skip_login:
+        print("Not signed in; starting browser sign-in…")
+        try:
+            cmd_login(argparse.Namespace(url=base, logout=False, no_browser=False))
+        except auth.SignInUnsupported:
+            print(f"{base} runs without sign-in; continuing unsigned.")
+            return
+    if skip_login:
         return
-    print("Not signed in; starting browser sign-in…")
     try:
-        cmd_login(argparse.Namespace(url=base, logout=False, no_browser=False))
-    except auth.SignInUnsupported:
-        print(f"{base} runs without sign-in; continuing unsigned.")
+        auth.require_organization(base, timeout=10)
+    except auth.AuthFailure as exc:
+        raise CliError(str(exc)) from exc
 
 
 # --- setup and capture ----------------------------------------------------------

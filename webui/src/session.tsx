@@ -31,6 +31,7 @@ import {
 } from "./install";
 import { countMySessions, hasTopicFile, onboardingDecision, sessionsReady } from "./onboarding";
 import { clearMemoryCaches, primeMemoryBook, setMemoryIdentity } from "./pages/memories/books";
+import { loadProjects } from "./projects";
 
 type WorkosModule = typeof import("./ee/workos");
 
@@ -62,9 +63,12 @@ function markInstallSkipped(): void {
   }
 }
 
-function warmMemoryBooks(headers: Record<string, string>, me: Me | null): void {
+function warmMemoryBooks(headers: Record<string, string>, me: Me | null, projectId?: string | null): void {
   setMemoryIdentity(me);
-  primeMemoryBook("team", headers);
+  primeMemoryBook("personal", headers);
+  if (projectId) {
+    primeMemoryBook("team", headers, projectId);
+  }
 }
 
 export type Session = {
@@ -96,11 +100,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      // Local/preview: open the trust walkthrough without WorkOS.
+      // Local/preview: walk briefing → Name your team → install without WorkOS.
       if (new URLSearchParams(location.search).get("briefing") === "1") {
         setGate({
           kind: "briefing",
-          next: "install",
+          next: "organization",
           mode: "none",
           me: null,
           flow: "install",
@@ -161,12 +165,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         return;
       }
       const me = result.kind === "ok" ? result.me : null;
-      warmMemoryBooks(authHeaders("workos"), me);
       if (me && !installSkipped()) {
         const flow = await detectOnboarding(authHeaders("workos"), me.user_id);
         if (cancelled) {
           return;
         }
+        const projects = await loadProjects(authHeaders("workos"));
+        if (cancelled) {
+          return;
+        }
+        warmMemoryBooks(authHeaders("workos"), me, projects[0]?.project_id);
         if (flow === "ready") {
           markInstallSkipped();
           markBriefingSeen();
@@ -193,6 +201,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         }
         setGate({ kind: "install", mode: "workos", me, flow: "install" });
         return;
+      }
+      if (me) {
+        const projects = await loadProjects(authHeaders("workos"));
+        if (cancelled) {
+          return;
+        }
+        warmMemoryBooks(authHeaders("workos"), me, projects[0]?.project_id);
       }
       setGate({ kind: "app", mode: "workos", me });
     })();
@@ -291,8 +306,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             const url = new URL(location.href);
             url.searchParams.delete("briefing");
             history.replaceState(null, "", url.pathname + url.search + url.hash);
-            setGate({ kind: "app", mode: "none", me: null });
-            return;
           }
           if (gate.next === "organization") {
             setGate({ kind: "organization" });
@@ -309,7 +322,15 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         onSubmit={async (name) => {
           const api = workosRef.current;
           if (!api) {
-            return { kind: "error", message: "Could not create the team. Try again." };
+            // Preview (?briefing=1): show the team form, then the install prompt.
+            const previewMe: Me = {
+              user_id: "preview",
+              email: null,
+              org_id: "preview",
+              org_name: name,
+            };
+            setGate({ kind: "install", mode: "none", me: previewMe, flow: "install" });
+            return { kind: "ok", me: previewMe };
           }
           const result = await api.createOrganization(name);
           if (result.kind === "unauthorized") {
@@ -325,7 +346,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     );
   }
   if (gate.kind === "install") {
-    const previewInstall = new URLSearchParams(location.search).get("install") === "1";
+    const previewInstall =
+      gate.mode === "none" || new URLSearchParams(location.search).get("install") === "1";
     return (
       <InstallGate
         flow={gate.flow}
@@ -483,16 +505,26 @@ async function detectOnboarding(
   userId: string,
 ): Promise<"ready" | "install" | "join"> {
   try {
-    const [treeResponse, sessionResponse] = await Promise.all([
-      fetch("/api/memories/tree", { headers }),
+    const [projects, sessionResponse] = await Promise.all([
+      loadProjects(headers),
       fetch("/api/sessions", { headers }),
     ]);
     let teamHasLessons = false;
-    let mySessionCount = 0;
-    if (treeResponse.ok) {
+    for (const project of projects) {
+      const treeResponse = await fetch(
+        `/api/memories/tree?scope=team&project=${encodeURIComponent(project.project_id)}`,
+        { headers },
+      );
+      if (!treeResponse.ok) {
+        continue;
+      }
       const tree = (await treeResponse.json()) as { files?: { path: string }[] };
-      teamHasLessons = hasTopicFile(tree.files ?? []);
+      if (hasTopicFile(tree.files ?? [])) {
+        teamHasLessons = true;
+        break;
+      }
     }
+    let mySessionCount = 0;
     if (sessionResponse.ok) {
       const rows = (await sessionResponse.json()) as { user_id?: string }[];
       if (Array.isArray(rows)) {

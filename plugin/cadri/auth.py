@@ -457,6 +457,52 @@ def check(base: str, timeout: float, account: str | None = None) -> str:
     return OK
 
 
+def me_status(base: str, timeout: float = 10, account: str | None = None) -> tuple[int, dict]:
+    """GET /api/me with the active bearer token. Network failures raise."""
+    headers = auth_headers(base, refresh_timeout=timeout, account=account)
+    request = urllib.request.Request(
+        f"{base}/api/me",
+        headers={"Accept": "application/json", **headers},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, parse_json(response.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, parse_json(exc.read())
+
+
+def require_organization(base: str, timeout: float = 10, account: str | None = None) -> None:
+    """Ensure the saved token carries a Cadri team.
+
+    Device login can succeed before the user names a team. After they create one in
+    the browser, a refresh binds that sole membership onto the token.
+    """
+    if os.environ.get("CADRI_API_TOKEN"):
+        return
+    try:
+        status, body = me_status(base, timeout=timeout, account=account)
+    except (OSError, ValueError) as exc:
+        raise AuthFailure(f"could not reach {base}: {exc}") from exc
+    if status == 200 and isinstance(body.get("org_id"), str) and body["org_id"]:
+        return
+    if status != 403 or body.get("error") != "no_organization":
+        if status in (401, 403):
+            raise AuthFailure("auth failed; run cadri login")
+        raise AuthFailure(f"could not load account ({status})")
+    entry = token_slot(base, account=account)
+    if isinstance(entry, dict) and entry.get("refresh_token"):
+        refreshed = refresh_entry(base, entry, timeout, account=account)
+        if refreshed is not None:
+            try:
+                status, body = me_status(base, timeout=timeout, account=account)
+            except (OSError, ValueError) as exc:
+                raise AuthFailure(f"could not reach {base}: {exc}") from exc
+            if status == 200 and isinstance(body.get("org_id"), str) and body["org_id"]:
+                return
+    raise AuthFailure("create your team in the Cadri browser app, then re-run cadri init")
+
+
 def start_device(base: str, timeout: float = 15) -> dict:
     status, body = post_json(f"{base}/auth/device/start", {}, timeout)
     if status == 404:

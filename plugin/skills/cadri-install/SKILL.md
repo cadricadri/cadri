@@ -22,18 +22,24 @@ Otherwise:
    ~/.local/bin/cadri init
    ```
 
-2. `cadri init` opens a browser once so the user can approve this machine. Tell the user to approve it, and wait.
+2. `cadri init` opens a browser once so the user can approve this machine. Right after the installer finishes and before (or as) you run init, tell the user exactly:
+
+   CLI is installed. Next up: cadri init — to approve access, find the window cadri opened in your browser.
+
+   Then wait for approval to finish.
 3. Read the summary `cadri init` prints:
    - Every agent it lists should show where its hooks went. Report any that say "not installed" and why.
    - If Codex is listed, tell the user to open Codex, type `/hooks`, and trust the Cadri hooks.
    - If the Cursor line says `cadri memory` is on the command allowlist, tell the user that once: memory commands run without an approval card, including in the background. That file replaces the command allowlist in Cursor Settings. If the line instead says to add `cadri memory` yourself, tell them that once, in the place it names. It is the only Cursor approval Cadri asks for.
    - If memory was skipped because git is missing, or init says the books were not cloned, explain that git is Cadri's memory storage and ask the user to run `xcode-select --install` when git is missing. Then run `cadri memory clone` and `cadri memory clone --scope personal`. Do not seed or join until both clones exist.
+   - If init says to create your team in the Cadri browser app: open https://app.cadri.io (not the install docs). Sign in if needed, **Name your team** when prompted, then re-run `cadri init` here. Do not treat the InstallGate copy-prompt screen as team creation — that screen only appears after a team exists.
 4. Tell the user their sessions are showing up on the Sessions page, and print the link: https://app.cadri.io/sessions . The page opens as soon as this person's sessions arrive. Memory work continues after that.
 5. Before you read the repo or any sessions, tell the user this usually takes several minutes, and longer when the repo or the window is large.
 
-   **Projects.** Prefer running install from the repo they care about. Run
-   `cadri discover --json --seed` and read `projects.candidates` (each has
-   `path`, `git_remote`, `suggested_name`, `session_count`). Ask how to proceed:
+   **Projects (required before seeding).** Prefer running install from the repo
+   they care about. Run `cadri discover --json --seed` and read
+   `projects.candidates` (each has `path`, `git_remote`, `suggested_name`,
+   `session_count`). Ask how to proceed:
 
    - **This repo** — only the current working tree (default when they ran install inside one repo).
    - **Pick** — they choose one or more candidates from the list.

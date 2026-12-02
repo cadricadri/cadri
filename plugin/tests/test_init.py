@@ -72,8 +72,26 @@ class InitHarness:
 
 class InitTests(InitHarness, BooksTestCase):
     def test_a_team_without_an_organization_stops_init(self):
-        self.server.respond("/api/sessions", (403, {"error": "no_organization"}))
-        code, _out, err = self.init()
+        import json
+        import time
+
+        self.server.gets["/api/me"] = (403, {"error": "no_organization"})
+        os.environ.pop("CADRI_API_TOKEN", None)
+        creds = self.user_home / ".config" / "cadri" / "credentials.json"
+        creds.parent.mkdir(parents=True, exist_ok=True)
+        creds.write_text(
+            json.dumps(
+                {
+                    self.server.url: {
+                        "access_token": "naked",
+                        "refresh_token": "r",
+                        "expires_at": time.time() + 3600,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        code, _out, err = self.cadri("init", "--url", self.server.url)
         self.assertEqual(code, 1)
         self.assertIn("create your team", err)
         self.assertIn("cadri init", err)

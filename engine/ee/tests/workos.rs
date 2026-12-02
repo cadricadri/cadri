@@ -154,6 +154,8 @@ async fn mock_authenticate(State(mock): State<Mock>, Json(body): Json<Value>) ->
         "urn:ietf:params:oauth:grant-type:device_code" => {
             match body["device_code"].as_str().unwrap() {
                 "approved" => issue("device-refresh", Some("org_1")),
+                // Real WorkOS device approvals often omit org_id; Cadri binds a sole membership.
+                "approved-no-org" => issue("no-org-refresh", None),
                 pending_or_error => error(pending_or_error),
             }
         }
@@ -1121,6 +1123,52 @@ async fn device_token_returns_tokens_once_approved() {
     let auth = bearer(body["access_token"].as_str().unwrap());
     let (status, _, _) = send(&app, get_with("/api/me", &[("authorization", &auth)])).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn device_token_binds_a_sole_existing_team() {
+    let (app, mock) = setup().await;
+    mock.directory.lock().unwrap().memberships.push((
+        "user_1".to_string(),
+        "org_1".to_string(),
+        "active".to_string(),
+    ));
+    let (status, _, body) = send(
+        &app,
+        request(
+            Method::POST,
+            "/auth/device/token",
+            &[],
+            Some(json!({ "device_code": "approved-no-org" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["refresh_token"], "rotated-refresh");
+    let auth = bearer(body["access_token"].as_str().unwrap());
+    let (status, _, me) = send(&app, get_with("/api/me", &[("authorization", &auth)])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["org_id"], "org_1");
+}
+
+#[tokio::test]
+async fn device_token_without_a_team_stays_naked() {
+    let (app, _) = setup().await;
+    let (status, _, body) = send(
+        &app,
+        request(
+            Method::POST,
+            "/auth/device/token",
+            &[],
+            Some(json!({ "device_code": "approved-no-org" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let auth = bearer(body["access_token"].as_str().unwrap());
+    let (status, _, me) = send(&app, get_with("/api/me", &[("authorization", &auth)])).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(me, json!({ "error": "no_organization" }));
 }
 
 #[tokio::test]

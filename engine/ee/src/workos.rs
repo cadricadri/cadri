@@ -388,6 +388,36 @@ impl WorkOs {
         .await
     }
 
+    /// Device / AuthKit tokens often omit `org_id` even when the user already has a team.
+    /// Bind the sole membership onto the token so CLI and cookie sessions can call the API.
+    /// No membership → leave the naked token (web shows Name your team). Several → reject.
+    pub(crate) async fn bind_sole_organization(
+        &self,
+        session: Session,
+    ) -> Result<Session, ApiError> {
+        let claims = self
+            .verify(&session.access_token, false)
+            .await
+            .map_err(token_error)?;
+        if nonempty(&claims.org_id).is_some() {
+            return Ok(session);
+        }
+        let org_id = match self.memberships(&claims.sub).await.map_err(workos_call)? {
+            Membership::None => return Ok(session),
+            Membership::One(org_id) => org_id,
+            Membership::Many => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "multiple_organizations",
+                ))
+            }
+        };
+        self.ensure_account(&org_id, &claims.sub).await?;
+        self.refresh_into(&session.refresh_token, &org_id)
+            .await
+            .map_err(workos_call)
+    }
+
     pub(crate) async fn device_start(&self) -> Result<DeviceAuthorization, WorkOsError> {
         let response = self
             .http
