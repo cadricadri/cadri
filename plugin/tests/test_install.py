@@ -26,6 +26,18 @@ from cadri.install import bundles, config, permissions  # noqa: E402
 from cadri.state import cadri_home  # noqa: E402
 from cadri.secrets import redact  # noqa: E402
 
+try:
+    import zstandard as _zstandard
+except ImportError:  # pragma: no cover - installed by `uv sync` / plugin deps
+    _zstandard = None
+
+
+def require_zstandard():
+    if _zstandard is None:
+        raise unittest.SkipTest("zstandard is required (uv sync in plugin/)")
+    return _zstandard
+
+
 # The same document the transcript parser reads. OpenCode 2 stores each turn in
 # session_message.data, with the role in the type column and assistant parts inline.
 OPENCODE_V2 = Path(__file__).resolve().parents[2] / "engine/core/src/transcript/fixtures/opencode_v2.json"
@@ -450,8 +462,7 @@ class CodexInstallTests(InstallTestCase):
         self.assertEqual(codex.thread_id(zst), "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")
 
     def test_discover_reads_zstd_compressed_rollouts(self):
-        import zstandard
-
+        zstandard = require_zstandard()
         day = self.home / ".codex" / "sessions" / "2026" / "11" / "22"
         day.mkdir(parents=True)
         tid = "01a205ab-79e7-7192-a5fa-8c68e337872a"
@@ -469,8 +480,7 @@ class CodexInstallTests(InstallTestCase):
         self.assertIn("/Users/admin/todo-list", text)
 
     def test_discover_prefers_plain_jsonl_when_both_exist(self):
-        import zstandard
-
+        zstandard = require_zstandard()
         day = self.home / ".codex" / "sessions" / "2026" / "11" / "22"
         day.mkdir(parents=True)
         tid = "01a205ab-79e7-7192-a5fa-8c68e337872a"

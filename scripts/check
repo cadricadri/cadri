@@ -51,5 +51,11 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 echo "plugin tests"
-cd "$root"
-python3 -m unittest discover -s plugin/tests -v
+cd "$root/plugin"
+if command -v uv >/dev/null 2>&1; then
+  uv sync --quiet
+  uv run python -m unittest discover -s tests -v
+else
+  python3 -m pip install -e . -q
+  PYTHONPATH=. python3 -m unittest discover -s tests -v
+fi
