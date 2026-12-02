@@ -24,7 +24,7 @@ Otherwise:
 
 2. `cadri init` opens a browser once so the user can approve this machine. Right after the installer finishes and before (or as) you run init, tell the user exactly:
 
-   CLI is installed. Next up: cadri init — to approve access, find the window cadri opened in your browser.
+   CLI is installed. Next up: cadri init — to approve access, find the window Cadri opened in your browser.
 
    Then wait for approval to finish.
 3. Read the summary `cadri init` prints:
