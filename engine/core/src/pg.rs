@@ -118,7 +118,7 @@ async fn migrate_locked(
 
 fn migration_sql(version: i64) -> Vec<String> {
     match version {
-        1 => schema::create_statements(&schema::SESSIONS, Dialect::Postgres, false),
+        1 => schema::create_statements(&schema::SESSIONS_V1, Dialect::Postgres, false),
         2 => [
             &schema::BILLING,
             &schema::BILLING_EVENTS,

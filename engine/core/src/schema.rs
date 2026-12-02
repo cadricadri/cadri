@@ -117,6 +117,42 @@ const fn bool_default(name: &'static str) -> Column {
     }
 }
 
+/// Shape created by Postgres migration 1. Later columns land via ALTER in
+/// migration 3; do not rewrite this once version 1 has been applied anywhere.
+pub static SESSIONS_V1: Table = Table {
+    name: "sessions",
+    columns: &[
+        text_required("org_id"),
+        text_required("session_id"),
+        text("hook_event"),
+        text_required("created_at"),
+        text_required("updated_at"),
+        text("user_id"),
+        text("harness"),
+        text("harness_version"),
+        text("model"),
+        text("model_version"),
+        text("client_timestamp"),
+        text("prompt"),
+        text_default("preview", DefaultValue::Empty),
+        text("started_at"),
+        text("ended_at"),
+        int_default("user_turns"),
+        int_default("assistant_turns"),
+        int_default("tool_calls"),
+        text("tool_counts"),
+        bool_default("has_writes"),
+        int_default("bytes"),
+        text_default("view", DefaultValue::EmptyObject),
+    ],
+    primary_key: &["org_id", "session_id"],
+    indexes: &[Index {
+        name: "sessions_org_updated",
+        columns: "org_id, updated_at DESC",
+    }],
+};
+
+/// Current sessions shape (v1 + project/cwd columns from migration 3).
 pub static SESSIONS: Table = Table {
     name: "sessions",
     columns: &[
