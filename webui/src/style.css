@@ -451,6 +451,7 @@ h1 {
   color: var(--ink);
   font-size: 15px;
   line-height: 1.55;
+  white-space: pre-line;
 }
 
 .install-panel .install-prompt {

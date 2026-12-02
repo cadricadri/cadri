@@ -1,6 +1,6 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { INSTALL_PROMPT, JOIN_PROMPT } from "../../install";
+import { INSTALL_PROMPT, INSTALL_TITLE, JOIN_PROMPT, JOIN_TITLE } from "../../install";
 import { EmptyBook } from "./EmptyBook";
 
 afterEach(() => {
@@ -14,7 +14,7 @@ function prompt(): string {
 describe("empty memory book", () => {
   it("asks a new team to install and shows the install prompt", () => {
     render(<EmptyBook scope="team" phase="install" />);
-    expect(screen.getByRole("heading", { name: "Connect your coding agents" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: INSTALL_TITLE })).toBeTruthy();
     expect(prompt()).toBe(INSTALL_PROMPT);
     expect(screen.getByRole("link", { name: "Open install docs" }).getAttribute("href")).toContain(
       "/docs/installation",
@@ -23,7 +23,7 @@ describe("empty memory book", () => {
 
   it("asks someone joining a book to revise it, not to seed a new one", () => {
     render(<EmptyBook scope="team" phase="install" flow="join" />);
-    expect(screen.getByRole("heading", { name: "Join your team's memory" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: JOIN_TITLE })).toBeTruthy();
     expect(prompt()).toBe(JOIN_PROMPT);
     expect(screen.queryByText(/cadri-memory-seed/)).toBeNull();
     expect(screen.getByRole("link", { name: "How joining works" }).getAttribute("href")).toContain(

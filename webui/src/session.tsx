@@ -19,7 +19,16 @@ import {
 } from "./auth";
 import { briefingSeen, markBriefingSeen, TrustBriefing } from "./briefing";
 import type { InviteResult, Me, OrgResult } from "./ee/workos";
-import { CopyButton, INSTALL_DOCS_URL, INSTALL_PROMPT, JOIN_DOCS_URL, JOIN_PROMPT } from "./install";
+import {
+  CopyButton,
+  INSTALL_BODY,
+  INSTALL_DOCS_URL,
+  INSTALL_PROMPT,
+  INSTALL_TITLE,
+  JOIN_DOCS_URL,
+  JOIN_PROMPT,
+  joinBody,
+} from "./install";
 import { countMySessions, hasTopicFile, onboardingDecision, sessionsReady } from "./onboarding";
 import { clearMemoryCaches, primeMemoryBook, setMemoryIdentity } from "./pages/memories/books";
 
@@ -449,12 +458,8 @@ function InstallGate({
   return (
     <main className="gate">
       <div className="panel install-panel">
-        <h1>{joining ? `Join ${team}` : "Connect your coding agents"}</h1>
-        <p className="hint">
-          {joining
-            ? `${team} already has memory. Paste this prompt into Claude Code, Cursor, Codex, or OpenCode. Your agent installs Cadri, signs this machine in, asks which projects (repos) to link, uploads your sessions for those projects, and revises the shared books. Your personal book starts empty. This usually takes several minutes, and longer when the book is large. This page opens as soon as your sessions arrive. Edit the prompt to use a smaller window.`
-            : "Paste this prompt into Claude Code, Cursor, Codex, or OpenCode. Your agent installs Cadri, signs this machine in, asks which projects (repos) to link, and uploads those sessions. Seeding usually takes several minutes. This page opens as soon as your sessions arrive, while seeding continues. Edit the prompt to use a smaller window."}
-        </p>
+        <h1>{joining ? `Join ${team}` : INSTALL_TITLE}</h1>
+        <p className="hint">{joining ? joinBody(team) : INSTALL_BODY}</p>
         <pre className="install-prompt">{prompt}</pre>
         <div className="form-actions">
           <CopyButton text={prompt} />
