@@ -863,7 +863,7 @@ function pickFile(store: MemoryStore | null, requested: string | null): MemoryFi
   if (named) {
     return named;
   }
-  return rootFile(store);
+  return rootFile(store) ?? null;
 }
 
 /** Path the UI treats as selected when a book has no topic files yet. */
