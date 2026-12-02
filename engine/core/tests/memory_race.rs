@@ -111,7 +111,8 @@ async fn two_s3_servers_race_a_ui_commit_and_both_land() {
 async fn s3_crash_before_the_log_create_publishes_once_on_retry() {
     let root = temp();
     let (fake, addr, _peer) = s3_pair(&root).await;
-    let config = git_config(&root);
+    let project = create_team_project(&addr);
+    let config = git_config(&root, &project);
     let repo = root.join("agent");
     let url = format!("http://{addr}/git/team.git");
     seed(&repo, &config, &url);
@@ -137,7 +138,8 @@ async fn s3_crash_before_the_log_create_publishes_once_on_retry() {
 async fn s3_crash_after_the_log_create_is_already_published() {
     let root = temp();
     let (fake, addr, peer) = s3_pair(&root).await;
-    let config = git_config(&root);
+    let project = create_team_project(&addr);
+    let config = git_config(&root, &project);
     let repo = root.join("agent");
     let url = format!("http://{addr}/git/team.git");
     seed(&repo, &config, &url);
@@ -149,8 +151,10 @@ async fn s3_crash_after_the_log_create_is_already_published() {
     assert_eq!(log_keys(&fake).len(), 2);
 
     // The peer loads the book after the crash, so it sees the stored entry.
-    let body = get_json(&peer, "/api/memories");
-    let log = get_json(&peer, "/api/memories/log");
+    let memories = format!("/api/memories?project={project}");
+    let log_path = format!("/api/memories/log?project={project}");
+    let body = get_json(&peer, &memories);
+    let log = get_json(&peer, &log_path);
     assert_eq!(log["commits"][0]["id"], sha);
     assert_eq!(file_map(&body)["note.md"], "after\n");
 
@@ -162,7 +166,7 @@ async fn s3_crash_after_the_log_create_is_already_published() {
         2,
         "the retry reuses the stored entry for {sha}"
     );
-    let after = get_json(&peer, "/api/memories/log");
+    let after = get_json(&peer, &log_path);
     assert_eq!(after["commits"].as_array().unwrap().len(), 2);
     assert_eq!(after["commits"][0]["id"], sha);
     let _ = fs::remove_dir_all(root);
@@ -189,7 +193,8 @@ async fn race_git_pushes(
     left.arm_publish_gate(gate.clone());
     right.arm_publish_gate(gate.clone());
     let (left_addr, right_addr) = serve_pair(&root, left, right).await;
-    let config = git_config(&root);
+    let project = create_team_project(&left_addr);
+    let config = git_config(&root, &project);
     let origin = root.join("origin");
     let left_url = format!("http://{left_addr}/git/team.git");
     let right_url = format!("http://{right_addr}/git/team.git");
@@ -270,8 +275,10 @@ async fn race_git_pushes(
         fresh,
     ))
     .await;
-    let body = get_json(&fresh_addr, "/api/memories");
-    let log = get_json(&fresh_addr, "/api/memories/log");
+    let memories = format!("/api/memories?project={project}");
+    let log_path = format!("/api/memories/log?project={project}");
+    let body = get_json(&fresh_addr, &memories);
+    let log = get_json(&fresh_addr, &log_path);
     let ids: Vec<&str> = log["commits"]
         .as_array()
         .unwrap()
@@ -297,10 +304,18 @@ async fn race_ui_commits(
     left.arm_publish_gate(gate.clone());
     right.arm_publish_gate(gate.clone());
     let (left_addr, right_addr) = serve_pair(&root, left, right).await;
+    let project = create_team_project(&left_addr);
     gate.arm(2);
-    let left_post = post_in_thread(left_addr, "left.md", "from the left server\n", "Add left");
+    let left_post = post_in_thread(
+        left_addr,
+        &project,
+        "left.md",
+        "from the left server\n",
+        "Add left",
+    );
     let right_post = post_in_thread(
         right_addr,
+        &project,
         "right.md",
         "from the right server\n",
         "Add right",
@@ -321,11 +336,13 @@ async fn race_ui_commits(
         fresh,
     ))
     .await;
-    let body = get_json(&fresh_addr, "/api/memories");
+    let memories = format!("/api/memories?project={project}");
+    let log_path = format!("/api/memories/log?project={project}");
+    let body = get_json(&fresh_addr, &memories);
     let files = file_map(&body);
     assert_eq!(files["left.md"], "from the left server\n");
     assert_eq!(files["right.md"], "from the right server\n");
-    let log = get_json(&fresh_addr, "/api/memories/log");
+    let log = get_json(&fresh_addr, &log_path);
     assert_eq!(log["commits"].as_array().unwrap().len(), 2);
     let _ = fs::remove_dir_all(root);
 }
@@ -440,6 +457,7 @@ fn push_in_thread(
 
 fn post_in_thread(
     addr: std::net::SocketAddr,
+    project: &str,
     path: &str,
     content: &str,
     message: &str,
@@ -447,15 +465,29 @@ fn post_in_thread(
     let path = path.to_string();
     let content = content.to_string();
     let message = message.to_string();
+    let commit_path = format!("/api/memories/commits?project={project}");
     std::thread::spawn(move || {
         let body = serde_json::to_vec(&json!({
             "message": message,
             "changes": [{ "op": "write", "path": path, "content": content }]
         }))
         .unwrap();
-        let (status, _) = http(&addr, "POST", "/api/memories/commits", Some(&body));
+        let (status, _) = http(&addr, "POST", &commit_path, Some(&body));
         status
     })
+}
+
+fn create_team_project(addr: &std::net::SocketAddr) -> String {
+    let body = serde_json::to_vec(&json!({"name": "race", "visibility": "team"})).unwrap();
+    let (status, payload) = http(addr, "POST", "/api/projects", Some(&body));
+    assert_eq!(
+        status,
+        201,
+        "create project: {}",
+        String::from_utf8_lossy(&payload)
+    );
+    let json: Value = serde_json::from_slice(&payload).unwrap();
+    json["project_id"].as_str().expect("project_id").to_string()
 }
 
 fn get_json(addr: &std::net::SocketAddr, path: &str) -> Value {
@@ -513,11 +545,13 @@ fn http(
     (status, payload.as_bytes().to_vec())
 }
 
-fn git_config(root: &Path) -> PathBuf {
+fn git_config(root: &Path, project: &str) -> PathBuf {
     let config = root.join("gitconfig");
     fs::write(
         &config,
-        "[user]\n\tname = Default\n\temail = default@cadri.local\n",
+        format!(
+            "[http]\n\textraHeader = X-Cadri-Project: {project}\n[user]\n\tname = Default\n\temail = default@cadri.local\n"
+        ),
     )
     .unwrap();
     config
