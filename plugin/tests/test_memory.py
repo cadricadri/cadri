@@ -120,7 +120,8 @@ class PushTests(BooksTestCase):
         self.assertIn("Sources: cursor:7a9e, claude_code:2f1c", stored)
         self.assertIn("Cadri-Author-Kind: robot", stored)
         self.assertIn("Cadri-Author-Label: Cursor agent", stored)
-        self.assertIn("Cadri-Session-Id: s1", stored)
+        # Seed cites past sessions via Sources:; the install turn is not Cadri-Session-Id.
+        self.assertNotIn("Cadri-Session-Id:", stored)
         self.assertIn("Cadri-Origin: seed", stored)
         self.assertNotIn("Update operations/deploys.md", stored)
 
@@ -489,6 +490,41 @@ class CliTests(BooksTestCase):
                 "session_id": "from-env",
             },
         )
+
+    def test_write_uses_the_active_hook_session_when_env_is_unset(self):
+        from cadri.state import set_active_session
+
+        set_active_session("codex", "01a238fa-85d1-7d40-b35e-886d6d76f37e")
+        server = FakeServer({"/api/memories/commits": (200, {"commit": "c" * 40}), "/api/memories/tip": (304, {})})
+        with mock.patch.dict(os.environ, {"CADRI_HARNESS": "codex"}, clear=False):
+            os.environ.pop("CADRI_SESSION_ID", None)
+            code, _, err = self.cli(
+                "memory", "write", "notes.md", "-m", "Add notes", "--agent", "bot-1", stdin="hello\n", server=server
+            )
+        self.assertEqual(code, 0, err)
+        post = next(r for r in server.requests if r["method"] == "POST")
+        self.assertEqual(post["body"]["session_id"], "01a238fa-85d1-7d40-b35e-886d6d76f37e")
+
+    def test_seed_write_omits_session_even_when_an_active_session_exists(self):
+        from cadri.state import set_active_session
+
+        set_active_session("codex", "seed-turn-should-not-link")
+        server = FakeServer({"/api/memories/commits": (200, {"commit": "c" * 40}), "/api/memories/tip": (304, {})})
+        with mock.patch.dict(os.environ, {"CADRI_SESSION_ID": "seed-turn-should-not-link", "CADRI_HARNESS": "codex"}):
+            code, _, err = self.cli(
+                "memory",
+                "write",
+                "architecture/MEMORY.md",
+                "-m",
+                "Brief the todo app",
+                "--agent",
+                "cadri-memory-seed",
+                stdin="# Architecture\n",
+                server=server,
+            )
+        self.assertEqual(code, 0, err)
+        post = next(r for r in server.requests if r["method"] == "POST")
+        self.assertNotIn("session_id", post["body"])
 
     def test_write_exits_3_on_a_conflict_and_lists_the_paths(self):
         server = FakeServer({"/api/memories/commits": (409, {"error": "conflict", "paths": ["deploy.md"]})})

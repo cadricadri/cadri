@@ -35,6 +35,50 @@ def log_path() -> Path:
     return cadri_home() / "hooks.log"
 
 
+def active_session_path(harness: str) -> Path:
+    """Pointer to the session that last ran a hook for this harness on this machine."""
+    return state_dir() / "active" / f"{safe_part(harness)}.json"
+
+
+def set_active_session(harness: str, session_id: str) -> None:
+    """Remember which agent session is live so `cadri memory write/push` can stamp it without the model inventing an id."""
+    harness = harness.strip()
+    session_id = session_id.strip()
+    if not harness or not session_id:
+        return
+    write_json(
+        active_session_path(harness),
+        {"harness": harness, "session_id": session_id, "updated_at": time.time()},
+    )
+
+
+def get_active_session(harness: str | None = None) -> str | None:
+    """Return the live session id for `harness`, or the most recently hooked session when harness is unset."""
+    if harness:
+        data = read_json(active_session_path(harness))
+        session_id = data.get("session_id")
+        return session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
+    root = state_dir() / "active"
+    try:
+        entries = [path for path in root.iterdir() if path.is_file() and path.suffix == ".json"]
+    except OSError:
+        return None
+    newest: tuple[float, str] | None = None
+    for path in entries:
+        data = read_json(path)
+        session_id = data.get("session_id")
+        if not isinstance(session_id, str) or not session_id.strip():
+            continue
+        at = data.get("updated_at")
+        try:
+            stamp = float(at) if at is not None else path.stat().st_mtime
+        except (TypeError, ValueError, OSError):
+            stamp = 0.0
+        if newest is None or stamp >= newest[0]:
+            newest = (stamp, session_id.strip())
+    return newest[1] if newest else None
+
+
 def safe_part(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", value)[:128] or "_"
 

@@ -317,6 +317,32 @@ class CursorTests(HookTestCase):
         data = self.json_hook("cursor", "session-start", self.base)
         self.assertIn("Deploys happen on Tuesdays", data["additional_context"])
         self.assertEqual(data["env"], {"CADRI_SESSION_ID": "k1", "CADRI_HARNESS": "cursor"})
+        from cadri.state import get_active_session
+
+        self.assertEqual(get_active_session("cursor"), "k1")
+
+    def test_codex_session_start_records_the_active_session_without_shell_env(self):
+        self.hook("codex", "session-start", {"session_id": "01a238fa-85d1-7d40-b35e-886d6d76f37e", "cwd": str(self.work)})
+        from cadri.state import get_active_session
+        from cadri.memory.books import session_for_commit
+
+        self.assertEqual(get_active_session("codex"), "01a238fa-85d1-7d40-b35e-886d6d76f37e")
+        with mock.patch.dict(os.environ, {"CADRI_HARNESS": "codex"}):
+            os.environ.pop("CADRI_SESSION_ID", None)
+            self.assertEqual(
+                session_for_commit("main", None, "codex"),
+                "01a238fa-85d1-7d40-b35e-886d6d76f37e",
+            )
+            # Seed still resolves the live id for push ownership; stamping is omitted later.
+            self.assertEqual(
+                session_for_commit("cadri-memory-seed", None, "codex"),
+                "01a238fa-85d1-7d40-b35e-886d6d76f37e",
+            )
+            from cadri.memory.push import trailers, robot
+
+            seed_msg = trailers(robot("codex", "cadri-memory-seed"), "01a238fa-85d1-7d40-b35e-886d6d76f37e")
+            self.assertNotIn("Cadri-Session-Id:", seed_msg)
+            self.assertIn("Cadri-Origin: seed", seed_msg)
 
     def test_prompt_context_arrives_with_the_first_tool_call(self):
         self.json_hook("cursor", "session-start", self.base)

@@ -27,9 +27,11 @@ Most memory upkeep is done by the `cadri-memory-keeper` subagent, in the backgro
 Follow `references/maintain.md`. Edit the files in the book directly with targeted edits, then publish:
 
 ```bash
-cadri memory push --book team -m "<the learning>" -m "<what happened and why it should persist>" -m "Sources: <harness>:<id>"
-cadri memory push --human --book personal -m "<the learning>" -m "<what the user asked and why it should persist>" -m "Sources: <harness>:<id>"
+cadri memory push --book team -m "<the learning>" -m "<what happened and why it should persist>"
+cadri memory push --human --book personal -m "<the learning>" -m "<what the user asked and why it should persist>"
 ```
+
+Cadri stamps `Cadri-Session-Id` from the live harness session (or `--session`) so Memories Generated links without you inventing an id. Add a third `-m "Sources: harness:id …"` only when citing a **different** past session (required for seed/join lessons from the seed window).
 
 Commit each learning before you edit the next. The subject, body, and `Sources:` rules are in `references/maintain.md` under How to write the commit. `push` commits only this session's files, rebases, and pushes. If it reports a conflict, load the `cadri-memory-repair` skill. If it says the server was not reachable, the commit is saved and Cadri pushes it after the turn. Never run `git commit`, `git push`, or `git reset` in a book yourself.
 

@@ -12,7 +12,7 @@ import sys
 
 from ..secrets import redact
 from . import sync
-from .books import Book, MemoryFailure, ensure_clone, http_json, local_head, session_id_from_env
+from .books import Book, MemoryFailure, ensure_clone, http_json, is_origin_agent, local_head, session_for_commit
 from .layout import TEAM_LAYOUT
 
 EXIT_CONFLICT = 3
@@ -46,15 +46,26 @@ def commit_files(
         changes.append({"op": "write", "path": path, "content": cleaned})
     if cleaned_message != message or rewritten:
         print("cadri: removed secrets before writing memory", file=sys.stderr)
+    agent_id = agent or default_agent_id()
+    session_id = session_for_commit(agent_id, session)
+    # Seed/join cite past sessions via Sources:; do not attach the install turn.
+    if is_origin_agent(agent_id):
+        session_id = None
+    elif session_id is None and not quiet:
+        print(
+            "cadri: no session id; this memory will not appear under Memories Generated "
+            "(hooks should have recorded the live session — open a harness turn, or pass --session)",
+            file=sys.stderr,
+        )
     body: dict = {
         "message": cleaned_message,
         "changes": changes,
-        "agent": agent or default_agent_id(),
+        "agent": agent_id,
     }
     if head:
         body["base"] = head
-    if session:
-        body["session_id"] = session
+    if session_id:
+        body["session_id"] = session_id
     status, _, reply = http_json(
         "POST", f"{book.base}/api/memories/commits?view=tree{book.query.replace('?', '&')}", book.base, body
     )
@@ -79,7 +90,7 @@ def commit_files(
 
 
 def write(book: Book, path: str, content: str, message: str, agent: str | None, session: str | None = None) -> int:
-    return commit_files(book, [(path, content)], message, agent, session or session_id_from_env())
+    return commit_files(book, [(path, content)], message, agent, session)
 
 
 def scaffold_team(book: Book) -> bool:

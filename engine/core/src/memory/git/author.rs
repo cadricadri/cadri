@@ -150,6 +150,9 @@ pub(crate) fn linked_sessions(
 }
 
 /// Every session id on `Sources:` lines, harness prefix removed, in order, without duplicates.
+///
+/// Only `harness:id` tokens count. Bare words (including prose like `Sources: this Codex session`)
+/// are ignored so a bad citation cannot block falling back to `Cadri-Session-Id`.
 pub(crate) fn cited_sessions(message: &str) -> Vec<String> {
     let normalized = normalize_newlines(message);
     let mut ids = Vec::new();
@@ -161,10 +164,12 @@ pub(crate) fn cited_sessions(message: &str) -> Vec<String> {
             if token.is_empty() {
                 continue;
             }
-            let id = HARNESSES
+            let Some(id) = HARNESSES
                 .iter()
                 .find_map(|harness| token.strip_prefix(harness)?.strip_prefix(':'))
-                .unwrap_or(token);
+            else {
+                continue;
+            };
             if valid_session(id) && !ids.iter().any(|seen| seen == id) {
                 ids.push(id.to_string());
             }
@@ -179,7 +184,7 @@ pub(super) fn session_from(message: &str) -> Option<String> {
         .lines()
         .rev()
         .find_map(|line| line.strip_prefix(SESSION_TRAILER));
-    // `Sources: <id>, …` or `Sources: <harness>:<id>, …`; the first source wins.
+    // `Sources: <harness>:<id>, …`; the first cited source wins when no Cadri-Session-Id.
     let legacy = || cited_sessions(&normalized).into_iter().next();
     trailer
         .map(str::trim)
@@ -217,13 +222,26 @@ mod tests {
     }
 
     #[test]
-    fn legacy_sources_line_names_the_session() {
-        let message = format!("Seed conventions\n\nSources: abc-123, def-456\n\n{TRAILERS}\n");
-        assert_eq!(session_from(&message).as_deref(), Some("abc-123"));
+    fn sources_line_requires_harness_prefix() {
+        let bare = format!("Seed conventions\n\nSources: abc-123, def-456\n\n{TRAILERS}\n");
+        assert_eq!(session_from(&bare), None);
+        assert!(cited_sessions(&bare).is_empty());
         let prefixed = "Add preferences\n\nSources: claude_code:2f1c-9a, cursor:7a9e\n";
         assert_eq!(session_from(prefixed).as_deref(), Some("2f1c-9a"));
         assert_eq!(session_from(&format!("Plain\n\n{TRAILERS}")), None);
         assert_eq!(session_from("x\n\nCadri-Session-Id: not valid!"), None);
+        let prose = "Due dates. Sources: this Codex session (2026-12-02).";
+        assert!(cited_sessions(prose).is_empty());
+        assert_eq!(
+            linked_sessions(
+                prose,
+                Some("01a238fa-85d1-7d40-b35e-886d6d76f37e"),
+                &Author::Robot {
+                    id: "codex-main".into()
+                }
+            ),
+            vec!["01a238fa-85d1-7d40-b35e-886d6d76f37e".to_string()]
+        );
     }
 
     #[test]

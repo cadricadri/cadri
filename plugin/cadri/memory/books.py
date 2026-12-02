@@ -326,5 +326,43 @@ def last_synced(book: Book) -> float | None:
         return None
 
 
-def session_id_from_env() -> str | None:
-    return os.environ.get("CADRI_SESSION_ID", "").strip() or None
+# Install seed/join cite past sessions via Sources:; never stamp their own turn as Cadri-Session-Id.
+ORIGIN_AGENTS = frozenset({"cadri-memory-seed", "cadri-memory-join"})
+
+
+def normalize_agent_name(agent: str | None) -> str:
+    """Hook payloads may name agents with a namespace (`cadri:cadri-memory-keeper`)."""
+    if not agent:
+        return "main"
+    return agent.rsplit(":", 1)[-1]
+
+
+def is_origin_agent(agent: str | None) -> bool:
+    name = normalize_agent_name(agent)
+    return name in ORIGIN_AGENTS or name.endswith("cadri-memory-seed") or name.endswith("cadri-memory-join")
+
+
+def session_id_from_env(harness: str | None = None) -> str | None:
+    """Resolve the writing session: explicit env first, then the harness's last hook session.
+
+    Hooks persist the live id under ~/.cadri/state/active/ because Codex and OpenCode
+    do not inject CADRI_SESSION_ID into the agent shell. Seed and join must not use this
+    for Cadri-Session-Id (see session_for_commit); they cite past sessions via Sources:.
+    """
+    from ..state import get_active_session
+
+    explicit = os.environ.get("CADRI_SESSION_ID", "").strip()
+    if explicit:
+        return explicit
+    return get_active_session(harness or os.environ.get("CADRI_HARNESS") or None)
+
+
+def session_for_commit(agent: str | None, session: str | None, harness: str | None = None) -> str | None:
+    """Resolve the live writing session for push ownership and Cadri-Session-Id.
+
+    Uses --session / $CADRI_SESSION_ID / the active hook session file. Seed and join
+    still resolve a session so push can claim their edits; trailers and the edit API
+    omit Cadri-Session-Id for those agents so Memories Generated follows Sources: only.
+    """
+    del agent  # ownership uses the resolved id; origin agents drop it at stamp time
+    return (session or "").strip() or session_id_from_env(harness)

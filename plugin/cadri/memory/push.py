@@ -23,7 +23,15 @@ from dataclasses import dataclass
 from ..secrets import redact
 from ..state import LockTimeout, locked
 from . import edits, repair
-from .books import Book, MemoryFailure, git, local_head, record_sync
+from .books import (
+    Book,
+    MemoryFailure,
+    git,
+    is_origin_agent,
+    local_head,
+    record_sync,
+    session_for_commit,
+)
 from .layout import TEAM_AREAS, team_area
 
 EXIT_CONFLICT = 3
@@ -84,7 +92,8 @@ def robot(harness: str | None, agent: str) -> Author:
 
 def trailers(author: Author, session: str | None) -> str:
     lines = [f"Cadri-Author-Kind: {author.kind}", f"Cadri-Author-Id: {author.id}", f"Cadri-Author-Label: {author.label}"]
-    if session:
+    # Seed/join must not attach the install turn; Memories Generated uses Sources: only.
+    if session and not is_origin_agent(author.id):
         lines.append(f"Cadri-Session-Id: {session}")
     if author.id.endswith("cadri-memory-seed"):
         lines.append("Cadri-Origin: seed")
@@ -473,10 +482,19 @@ def caller_from(
     human: Author | None,
     since: float | None = None,
 ) -> Caller:
+    harness = harness or os.environ.get("CADRI_HARNESS") or None
+    agent = normalize_agent(agent or os.environ.get("CADRI_AGENT"))
+    resolved = session_for_commit(agent, session, harness)
+    if resolved is None and not is_origin_agent(agent):
+        print(
+            "cadri: no session id; this memory will not appear under Memories Generated "
+            "(hooks should have recorded the live session — open a harness turn, or pass --session)",
+            file=sys.stderr,
+        )
     return Caller(
-        session=session or os.environ.get("CADRI_SESSION_ID") or None,
-        harness=harness or os.environ.get("CADRI_HARNESS") or None,
-        agent=normalize_agent(agent or os.environ.get("CADRI_AGENT")),
+        session=resolved,
+        harness=harness,
+        agent=agent,
         human=human,
         since=since,
     )
@@ -484,6 +502,6 @@ def caller_from(
 
 def normalize_agent(agent: str | None) -> str:
     """Hook payloads name plugin agents with their namespace (`cadri:cadri-memory-keeper`)."""
-    if not agent:
-        return "main"
-    return agent.rsplit(":", 1)[-1]
+    from .books import normalize_agent_name
+
+    return normalize_agent_name(agent)

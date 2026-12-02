@@ -93,6 +93,10 @@ def run(event: str | None, harness: str, stdin: str) -> int:
         elif event in EVENTS:
             inp = adapter.parse(event, raw)
             note = f"session={inp.session_id} agent={inp.agent or '-'}"
+            if inp.session_id:
+                from ..state import set_active_session
+
+                set_active_session(inp.harness or harness, inp.session_id)
             result = core.handle(inp, adapter)
             try:
                 adapter.apply_env(inp, result.output)
