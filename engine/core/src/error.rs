@@ -14,7 +14,8 @@ pub struct ApiError {
     /// Paths a memory edit touched that changed since the caller's base.
     pub paths: Option<Vec<String>>,
     /// Extra response headers, such as a rotated session cookie on an error.
-    pub headers: HeaderMap,
+    /// Boxed so the common path, which sets none, does not enlarge `Result`.
+    pub headers: Option<Box<HeaderMap>>,
 }
 
 impl ApiError {
@@ -23,12 +24,14 @@ impl ApiError {
             status,
             message: message.into(),
             paths: None,
-            headers: HeaderMap::new(),
+            headers: None,
         }
     }
 
     pub fn with_headers(mut self, headers: HeaderMap) -> Self {
-        self.headers = headers;
+        if !headers.is_empty() {
+            self.headers = Some(Box::new(headers));
+        }
         self
     }
 
@@ -52,7 +55,9 @@ impl IntoResponse for ApiError {
             None => json!({ "error": self.message }),
         };
         let mut response = (self.status, Json(body)).into_response();
-        response.headers_mut().extend(self.headers);
+        if let Some(headers) = self.headers {
+            response.headers_mut().extend(*headers);
+        }
         response
     }
 }
