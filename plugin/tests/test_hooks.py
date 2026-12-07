@@ -15,7 +15,7 @@ from unittest import mock
 
 from support import PLUGIN, BooksTestCase
 
-from cadri import auth, capture
+from cadri import auth, capture, mcp, plans
 from cadri.hooks import adapters, core, run
 from cadri.hooks.adapters.codex import patch_paths
 from cadri.memory import digests, edits, sync
@@ -156,6 +156,28 @@ class ClaudeTests(HookTestCase):
         out = self.search_cli("memory", "search", "--session", "c1", "--harness", "claude")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout, "")
+
+    def test_mcp_search_uses_the_cwd_saved_for_its_session(self):
+        self.start()
+        self.hook("claude", "prompt", {"session_id": "c1", "prompt": "billing retries and rate limits"})
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        previous = Path.cwd()
+        os.chdir(elsewhere)
+        try:
+            text = mcp.search_text("c1", "claude", None)
+        finally:
+            os.chdir(previous)
+        self.assertIn(str(self.team.path / "components/billing.md"), text)
+
+    def test_stop_crash_still_runs_capture_and_pending_push_fallback(self):
+        self.start()
+        self.hook("claude", "prompt", {"session_id": "c1", "prompt": "Why do billing retries hit the rate limits?"})
+        transcript = self.tmp / "nested-event.jsonl"
+        transcript.write_text(json.dumps({"event": {"type": {"name": "metadata"}}}) + "\n", encoding="utf-8")
+        with mock.patch.object(plans, "extract", side_effect=TypeError("unhashable type: 'dict'")):
+            self.hook("claude", "stop", {"session_id": "c1", "transcript_path": str(transcript)})
+        self.assertEqual(len(self.uploads), 1)
 
     def test_the_search_tool_answers_over_mcp(self):
         self.start()
@@ -306,7 +328,9 @@ class CodexTests(HookTestCase):
             "*** Add File: notes/new.md\n+x\n*** End Patch\n"
         )
         self.assertEqual(patch_paths(patch), ["components/billing.md", "notes/new.md"])
-        self.hook("codex", "edit", {"session_id": "x1", "cwd": str(self.team.path), "tool_name": "apply_patch", "tool_input": {"command": patch}})
+        patch = patch.replace("components/billing.md", str(self.team.path / "components/billing.md"))
+        patch = patch.replace("notes/new.md", str(self.team.path / "notes/new.md"))
+        self.hook("codex", "edit", {"session_id": "x1", "cwd": str(self.work), "tool_name": "apply_patch", "tool_input": {"command": patch}})
         self.assertEqual(sorted(edits.latest(self.team)), ["components/billing.md", "notes/new.md"])
 
 
@@ -454,7 +478,7 @@ class CursorTests(HookTestCase):
             self.json_hook(
                 "cursor",
                 "edit",
-                {**self.base, "file_path": str(target), "workspace_roots": [str(self.team.path)]},
+                {**self.base, "file_path": str(target), "workspace_roots": [str(self.work)]},
             ),
             {},
         )

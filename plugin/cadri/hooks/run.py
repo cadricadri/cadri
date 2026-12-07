@@ -14,7 +14,7 @@ import time
 import traceback
 
 from ..state import cadri_home, log_path
-from . import adapters, core
+from . import adapters, core, events as ev
 from .events import EVENTS
 
 
@@ -85,6 +85,7 @@ def run(event: str | None, harness: str, stdin: str) -> int:
     answer = ""
     started = time.monotonic()
     note = "ignored"
+    inp = None
     try:
         raw = parse(stdin)
         event = event or adapter.legacy_event(raw)
@@ -108,6 +109,9 @@ def run(event: str | None, harness: str, stdin: str) -> int:
             answer = adapter.empty(event)
     except Exception:  # noqa: BLE001
         log(f"{harness} {event} hook failed:\n{traceback.format_exc()}")
+        if event == ev.STOP and inp is not None:
+            jobs = core.stop_failure_jobs(inp, adapter)
+            log(f"{harness} Stop failed; running capture/push fallback")
         answer = adapter.empty(event) if event else ""
     if tracing():
         elapsed = (time.monotonic() - started) * 1000

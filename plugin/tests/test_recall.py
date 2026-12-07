@@ -63,3 +63,27 @@ class MentionTests(unittest.TestCase):
         text = recall.render([self.book], "Why is checkout synchronous?")
         self.assertTrue(text.startswith("Cadri remembered "))
         self.assertIn("features/checkout/why.md", text)
+
+    def test_common_terms_are_suppressed_when_a_rare_term_is_available(self):
+        for index in range(3):
+            write(self.root, f"notes/general-{index}.md", "The plan and audit are with a friend.\n")
+        write(self.root, "features/checkout/locking.md", "Checkout uses a lock before payment.\n")
+
+        found = recall.mentions([self.book], "What is the plan for a checkout lock? audit friend")
+
+        self.assertEqual([mention.term for mention in found], ["lock"])
+        self.assertEqual(
+            {hit.path for mention in found for hit in mention.shown},
+            {"features/checkout/locking.md"},
+        )
+
+    def test_common_terms_alone_do_not_trigger_unrelated_hits(self):
+        for index in range(3):
+            write(self.root, f"notes/general-{index}.md", "The plan and audit are with a friend.\n")
+        self.assertEqual(recall.mentions([self.book], "audit plan friend"), [])
+
+    def test_render_labels_team_and_personal_results(self):
+        personal = Book(self.root)
+        personal.label = "personal"
+        text = recall.render([personal], "payment authorized")
+        self.assertIn("[personal]", text)

@@ -239,7 +239,9 @@ def prompt(inp: HookInput, adapter: Adapter) -> Result:
     if is_subagent(inp):
         return result
     base = auth.server_url()
-    books = present(bk.local_books(base))
+    # Hook subprocess cwd is not a reliable proxy for the project that emitted
+    # this event. Use the harness-provided cwd so memory search stays project-scoped.
+    books = present(bk.local_books(base, cwd=inp.cwd))
     text = inp.prompt or ""
     parts: list[str] = []
     if books and text:
@@ -279,7 +281,7 @@ def tool_after(inp: HookInput, adapter: Adapter) -> Result:
     data = current.load()
     parts = []
     if not data.get("seed_delivered"):
-        books = bk.local_books()
+        books = bk.local_books(cwd=data.get("cwd"))
         if books:
             parts.append(context.render(context.Inputs(books, {}, inp.session_id, [], adapter.names)))
     pending = data.get("pending_context")
@@ -297,7 +299,7 @@ def tool_after(inp: HookInput, adapter: Adapter) -> Result:
 def edit(inp: HookInput, adapter: Adapter) -> Result:
     if not inp.edited_paths:
         return Result()
-    books = bk.local_books()
+    books = bk.local_books(cwd=inp.cwd)
     agent = push.normalize_agent(inp.agent)
     for path in inp.edited_paths:
         for book in books:
@@ -337,7 +339,7 @@ def sweep_job(books: list[bk.Book], harness: str) -> Job:
 
 def stop(inp: HookInput, adapter: Adapter) -> Result:
     result = Result(background=[upload_job(inp, adapter)])
-    books = present(bk.local_books())
+    books = present(bk.local_books(cwd=inp.cwd))
     current = None if is_subagent(inp) else session(inp)
     if current and inp.session_id:
         data = current.load()
@@ -375,6 +377,19 @@ def stop(inp: HookInput, adapter: Adapter) -> Result:
     if books and bk.git_ready():
         result.background.append(sweep_job(books, inp.harness))
     return result
+
+
+def stop_failure_jobs(inp: HookInput, adapter: Adapter) -> list[Job]:
+    """Keep capture and pending pushes running if Stop reflection itself crashes."""
+    jobs: list[Job] = [upload_job(inp, adapter)]
+    try:
+        books = present(bk.local_books(cwd=inp.cwd))
+        if books and bk.git_ready():
+            jobs.append(sweep_job(books, inp.harness))
+    except Exception:  # noqa: BLE001
+        # The caller logs the original Stop failure; capture is still worth attempting.
+        pass
+    return jobs
 
 
 def pre_compact(inp: HookInput, adapter: Adapter) -> Result:

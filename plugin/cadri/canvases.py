@@ -348,6 +348,8 @@ def _slug_title(slug: str) -> str:
 
 def _tool_call(value: dict) -> tuple[str | None, object]:
     kind = value.get("type")
+    if not isinstance(kind, str):
+        return None, None
     if kind in {"tool_use", "server_tool_use"} and isinstance(value.get("name"), str):
         return value["name"], value.get("input")
     if kind == "tool" and isinstance(value.get("tool") or value.get("name"), str):

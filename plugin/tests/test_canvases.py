@@ -97,6 +97,10 @@ class CanvasTests(unittest.TestCase):
         )
         self.assertEqual(canvases.extract(blob), [])
 
+    def test_object_valued_type_metadata_is_ignored_safely(self):
+        blob = json.dumps({"event": {"type": {"name": "metadata"}, "value": "ordinary event"}})
+        self.assertEqual(canvases.extract(blob), [])
+
     def test_the_file_replaces_the_draft_and_the_upload_carries_it(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

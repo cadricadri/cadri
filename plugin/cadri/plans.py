@@ -172,6 +172,10 @@ def _walk(value: object, plans: list[dict]) -> None:
 
 def _tool_call(value: dict) -> tuple[str | None, object]:
     kind = value.get("type")
+    # Some harnesses use an object-valued `type` field for nested metadata.
+    # Membership checks against the string sets below raise TypeError for dicts.
+    if not isinstance(kind, str):
+        return None, None
     if kind in {"tool_use", "server_tool_use"} and isinstance(value.get("name"), str):
         return value["name"], value.get("input")
     if kind == "tool" and isinstance(value.get("tool") or value.get("name"), str):

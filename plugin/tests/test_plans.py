@@ -121,6 +121,10 @@ class PlanTests(unittest.TestCase):
         )
         self.assertEqual(plans.extract(blob), [])
 
+    def test_object_valued_type_metadata_is_ignored_safely(self):
+        blob = json.dumps({"event": {"type": {"name": "metadata"}, "value": "ordinary event"}})
+        self.assertEqual(plans.extract(blob), [])
+
     def test_opencode_plan_files_live_in_the_singular_plan_directory(self):
         body = "# Rename\n\nThe button says Save, because the old label described the implementation and confused people.\n"
         hit = json.dumps(

@@ -23,11 +23,17 @@ TOOL = "cadri_search"
 def search_text(session_id: str | None, harness: str | None, prompt: str | None, url: str | None = None) -> str:
     """Matching lines for this prompt, or "" when there is nothing to show."""
     text = prompt or ""
+    cwd = None
+    if session_id:
+        record = Session(harness or "cursor", session_id)
+        data = record.load()
+        if isinstance(data.get("cwd"), str):
+            cwd = data["cwd"]
     if not text and session_id:
-        text = str(Session(harness or "cursor", session_id).load().get("last_prompt") or "")
+        text = str(data.get("last_prompt") or "")
     if not text:
         return ""
-    books = [book for book in bk.local_books(url or auth.server_url()) if book.path.is_dir()]
+    books = [book for book in bk.local_books(url or auth.server_url(), cwd=cwd) if book.path.is_dir()]
     body = recall.render(books, text)
     if not body:
         return ""
@@ -71,13 +77,20 @@ def handle(message: dict) -> dict | None:
 
 
 def serve() -> None:
+    print("cadri MCP server started (stdio)", file=sys.stderr, flush=True)
     while True:
-        message = read_message()
+        try:
+            message = read_message()
+        except Exception as exc:  # noqa: BLE001
+            print(f"cadri MCP protocol read failed: {exc}", file=sys.stderr, flush=True)
+            return
         if message is None:
             return
         response = handle(message)
         if response is not None:
             write_message(response)
+            if message.get("method") == "initialize":
+                print("cadri MCP initialize answered", file=sys.stderr, flush=True)
 
 
 def _tool() -> dict:

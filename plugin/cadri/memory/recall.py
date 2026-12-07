@@ -20,6 +20,8 @@ MAX_FILES = 2000
 HITS_PER_TERM = 3
 MAX_TERMS = 6
 SNIPPET_CHARS = 160
+COMMON_TERM_MIN_FILES = 3
+COMMON_TERM_FILE_RATIO = 0.20
 WORD = re.compile(r"[a-z0-9]+")
 STOPWORDS = frozenset(
     """
@@ -164,10 +166,12 @@ def mentions(books: list[Book], prompt: str, per_term: int = HITS_PER_TERM, max_
         return []
     patterns = {term: re.compile(rf"\b{re.escape(term)}s?\b", re.IGNORECASE) for term in query}
     found: dict[str, list[Hit]] = {term: [] for term in query}
+    files_seen = 0
     for book in books:
         if not book.path.is_dir():
             continue
         for file in markdown_files(book.path):
+            files_seen += 1
             relative = file.relative_to(book.path).as_posix()
             try:
                 lines = file.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -177,7 +181,15 @@ def mentions(books: list[Book], prompt: str, per_term: int = HITS_PER_TERM, max_
                 for term in query:
                     if patterns[term].search(line):
                         found[term].append(Hit(book, relative, number, line.strip()))
-    order = sorted((term for term in query if found[term]), key=lambda term: (len(found[term]), term))[:max_terms]
+    # Ignore terms spread across much of the available memory. They are usually
+    # incidental words (for example "plan" or "audit") and produce unrelated hits.
+    common_at = max(COMMON_TERM_MIN_FILES, int(files_seen * COMMON_TERM_FILE_RATIO + 0.999))
+    file_hits = {
+        term: {(str(hit.book.path), hit.path) for hit in found[term]}
+        for term in query
+    }
+    useful = [term for term in query if found[term] and len(file_hits[term]) < common_at]
+    order = sorted(useful, key=lambda term: (len(file_hits[term]), len(found[term]), term))[:max_terms]
     used: set[tuple[str, str, int]] = set()
     results: list[Mention] = []
     for term in order:
@@ -215,7 +227,8 @@ def render(books: list[Book], prompt: str) -> str:
         lines.append(f"- {mention.term}")
         for hit in mention.shown:
             text = hit.text if len(hit.text) <= SNIPPET_CHARS else hit.text[:SNIPPET_CHARS].rstrip() + "…"
-            lines.append(f"  {hit.book.path / hit.path}:{hit.line}: {text}")
+            scope = getattr(hit.book, "label", "memory")
+            lines.append(f"  [{scope}] {hit.book.path / hit.path}:{hit.line}: {text}")
         extra = mention.total - len(mention.shown)
         if extra:
             lines.append(f"  … {extra} more for {mention.term}")
