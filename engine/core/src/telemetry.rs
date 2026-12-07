@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use axum::extract::Request;
-use axum::http::{header, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -82,6 +82,10 @@ const ORG_STATUSES: &[&str] = &[
 
 const CONTRIBUTOR_BUCKETS: &[&str] = &["1", "2-3", "4-8", "9+"];
 
+/// Distinct release tags kept as Prometheus labels. Further tags share `other`
+/// so a public telemetry post cannot mint a series per header value.
+const MAX_PLUGIN_VERSIONS: usize = 32;
+
 const PLUGIN_COMMANDS: &[&str] = &[
     "init",
     "login",
@@ -116,6 +120,7 @@ struct Metrics {
     page_content: HistogramVec,
     client_duration: HistogramVec,
     plugin_duration: HistogramVec,
+    plugin_requests: IntCounterVec,
     git_duration: HistogramVec,
     git_children: IntGauge,
     s3_put: Histogram,
@@ -178,6 +183,14 @@ fn metrics() -> &'static Metrics {
             HTTP_BUCKETS,
             &["command"],
         );
+        let plugin_requests = IntCounterVec::new(
+            Opts::new(
+                "cadri_plugin_requests_total",
+                "Plugin HTTP requests by release tag. unknown is a command report with no version.",
+            ),
+            &["version"],
+        )
+        .expect("plugin requests");
         let git_duration = histogram(
             "cadri_git_duration_seconds",
             "Engine git subprocess duration in seconds.",
@@ -264,6 +277,7 @@ fn metrics() -> &'static Metrics {
             Box::new(page_content.clone()),
             Box::new(client_duration.clone()),
             Box::new(plugin_duration.clone()),
+            Box::new(plugin_requests.clone()),
             Box::new(git_duration.clone()),
             Box::new(git_children.clone()),
             Box::new(s3_put.clone()),
@@ -289,6 +303,7 @@ fn metrics() -> &'static Metrics {
             page_content,
             client_duration,
             plugin_duration,
+            plugin_requests,
             git_duration,
             git_children,
             s3_put,
@@ -346,14 +361,25 @@ where
     }
 }
 
+tokio::task_local! {
+    static REQUEST_PLUGIN: Option<String>;
+}
+
 pub async fn track(request: Request, next: Next) -> Response {
     let method = method_label(request.method());
     let route = route_template(request.uri().path());
+    let plugin = plugin_report(request.headers(), route);
+    if let Some(label) = plugin.metric.as_deref() {
+        metrics().plugin_requests.with_label_values(&[label]).inc();
+    }
     let started = Instant::now();
     // Probes would otherwise pin this gauge at 1: the scrape reads it while
     // the scrape request is still inside this middleware.
     let _in_flight = InFlight::enter(route != "/metrics" && route != "/healthz");
-    let response = next.run(request).await;
+    let logged = plugin.logged.clone();
+    let response = REQUEST_PLUGIN
+        .scope(logged.clone(), async move { next.run(request).await })
+        .await;
     let class = status_class(response.status());
     let metrics = metrics();
     metrics
@@ -364,7 +390,34 @@ pub async fn track(request: Request, next: Next) -> Response {
         .http_requests
         .with_label_values(&[method, route, class])
         .inc();
+    let error = response
+        .extensions()
+        .get::<crate::error::ErrorMessage>()
+        .map(|message| message.0.as_str());
+    if let Some(line) = failure_line(method, route, response.status(), logged.as_deref(), error) {
+        eprintln!("{line}");
+    }
     response
+}
+
+/// Release tag for the request being handled, when the plugin sent one.
+pub(crate) fn plugin_for_log() -> Option<String> {
+    REQUEST_PLUGIN
+        .try_with(|plugin| plugin.clone())
+        .ok()
+        .flatten()
+}
+
+/// `eprintln` that names the plugin release when the log happens inside a request.
+pub fn log_during_request(message: impl std::fmt::Display) {
+    log_with(plugin_for_log().as_deref(), message);
+}
+
+pub(crate) fn log_with(plugin: Option<&str>, message: impl std::fmt::Display) {
+    match plugin {
+        Some(plugin) => eprintln!("plugin={plugin} {message}"),
+        None => eprintln!("{message}"),
+    }
 }
 
 struct InFlight(bool);
@@ -710,6 +763,128 @@ fn client_route(path: &str) -> Option<&'static str> {
     }
 }
 
+struct PluginReport {
+    /// Counter label. Browser and probe traffic stay out of this series.
+    metric: Option<String>,
+    /// Sanitized `X-Cadri-Plugin-Version`, for logs. None when it was not sent.
+    logged: Option<String>,
+}
+
+static PLUGIN_VERSIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn plugin_report(headers: &HeaderMap, route: &str) -> PluginReport {
+    let logged = headers
+        .get("x-cadri-plugin-version")
+        .map(plugin_version_label);
+    let metric = match &logged {
+        Some(label) => Some(label.clone()),
+        None if route == "/api/telemetry/plugin" => Some("unknown".to_string()),
+        None => None,
+    };
+    PluginReport { metric, logged }
+}
+
+/// GitHub release tag (`0.3.0`), `source` for a checkout, or `other`.
+fn plugin_version_label(value: &HeaderValue) -> String {
+    let Ok(text) = value.to_str() else {
+        return "other".to_string();
+    };
+    let text = text.trim();
+    if text == "source" {
+        return "source".to_string();
+    }
+    if release_tag(text) {
+        return remember_release(text);
+    }
+    "other".to_string()
+}
+
+/// Three numeric components, no leading zeros, matching a release tag.
+fn release_tag(text: &str) -> bool {
+    let mut parts = text.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let Some(minor) = parts.next() else {
+        return false;
+    };
+    let Some(patch) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none() && semver_part(major) && semver_part(minor) && semver_part(patch)
+}
+
+fn semver_part(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 4
+        && bytes.iter().all(|byte| byte.is_ascii_digit())
+        && (bytes.len() == 1 || bytes[0] != b'0')
+}
+
+fn remember_release(tag: &str) -> String {
+    let mut seen = PLUGIN_VERSIONS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    remember_release_in(&mut seen, tag)
+}
+
+fn remember_release_in(seen: &mut Vec<String>, tag: &str) -> String {
+    if seen.iter().any(|kept| kept == tag) {
+        return tag.to_string();
+    }
+    if seen.len() >= MAX_PLUGIN_VERSIONS {
+        return "other".to_string();
+    }
+    seen.push(tag.to_string());
+    tag.to_string()
+}
+
+/// One line for a failed plugin call, or any 5xx. Probes are skipped.
+/// `None` when this response should stay quiet.
+fn failure_line(
+    method: &str,
+    route: &str,
+    status: StatusCode,
+    plugin: Option<&str>,
+    error: Option<&str>,
+) -> Option<String> {
+    if route == "/healthz" || route == "/metrics" {
+        return None;
+    }
+    let from_plugin = plugin.is_some();
+    if !status.is_server_error() && !(from_plugin && status.is_client_error()) {
+        return None;
+    }
+    let plugin = plugin.unwrap_or("absent");
+    let status = status.as_u16();
+    match error.map(one_line).filter(|line| !line.is_empty()) {
+        Some(error) => Some(format!(
+            "request failed method={method} route={route} status={status} plugin={plugin} error={error}"
+        )),
+        None => Some(format!(
+            "request failed method={method} route={route} status={status} plugin={plugin}"
+        )),
+    }
+}
+
+fn one_line(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if out.len() >= 240 {
+            break;
+        }
+        if ch.is_control() {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
 fn plugin_command(command: &str) -> Option<&'static str> {
     PLUGIN_COMMANDS
         .iter()
@@ -914,6 +1089,66 @@ mod tests {
         );
         assert_eq!(plugin_command("memory_push"), Some("memory_push"));
         assert_eq!(plugin_command("memory_push;rm"), None);
+        assert!(release_tag("0.3.0"));
+        assert!(release_tag("1.10.12"));
+        assert!(!release_tag("v0.3.0"));
+        assert!(!release_tag("0.3"));
+        assert!(!release_tag("0.3.0-rc.1"));
+        assert!(!release_tag("00.3.0"));
+        assert!(!release_tag("0.03.0"));
+        assert!(!release_tag("source"));
+        assert!(!release_tag("user@example.com"));
+        assert_eq!(
+            plugin_version_label(&HeaderValue::from_static("0.3.0")),
+            "0.3.0"
+        );
+        assert_eq!(
+            plugin_version_label(&HeaderValue::from_static("source")),
+            "source"
+        );
+        assert_eq!(
+            plugin_version_label(&HeaderValue::from_static("user@example.com")),
+            "other"
+        );
+        let mut seen = Vec::new();
+        for n in 0..MAX_PLUGIN_VERSIONS {
+            let tag = format!("8.{n}.0");
+            assert_eq!(remember_release_in(&mut seen, &tag), tag);
+        }
+        assert_eq!(remember_release_in(&mut seen, "8.99.0"), "other");
+        assert_eq!(
+            failure_line(
+                "POST",
+                "/api/sessions",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("0.3.0"),
+                Some("memory git failed: boom\nnext")
+            ),
+            Some(
+                "request failed method=POST route=/api/sessions status=500 plugin=0.3.0 error=memory git failed: boom next"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            failure_line(
+                "GET",
+                "/healthz",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            failure_line(
+                "GET",
+                "/api/me",
+                StatusCode::UNAUTHORIZED,
+                None,
+                Some("unauthorized")
+            ),
+            None
+        );
         assert_eq!(
             git_op(&["-c", "uploadpack.hideRefs=refs/cadri", "upload-pack"]),
             "upload-pack"

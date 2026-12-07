@@ -24,6 +24,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from . import version as plugin_version
+
 DEFAULT_URL = "https://app.cadri.io"
 REFRESH_MARGIN_SECONDS = 60
 DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -340,7 +342,11 @@ def fetch_identity(base: str, tokens: dict, timeout: float = 10) -> dict | None:
         return None
     request = urllib.request.Request(
         f"{base}/api/me",
-        headers={"Accept": "application/json", "Authorization": f"Bearer {access}"},
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {access}",
+            **plugin_version.headers(),
+        },
         method="GET",
     )
     try:
@@ -359,7 +365,11 @@ def post_json(url: str, body: dict, timeout: float) -> tuple[int, dict]:
     request = urllib.request.Request(
         url,
         data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            **plugin_version.headers(),
+        },
         method="POST",
     )
     try:
@@ -394,11 +404,14 @@ def refresh_entry(base: str, entry: dict, timeout: float, account: str | None = 
     try:
         status, body = post_json(f"{base}/auth/refresh", {"refresh_token": refresh}, timeout)
     except (OSError, ValueError) as exc:
-        print(f"cadri: could not refresh credentials: {exc}", file=sys.stderr)
+        print(f"cadri: {plugin_version.note(f'could not refresh credentials: {exc}')}", file=sys.stderr)
         return None
     refreshed = token_entry(body, entry) if status == 200 else None
     if refreshed is None:
-        print(f"cadri: credential refresh failed ({status}); run cadri login", file=sys.stderr)
+        print(
+            f"cadri: {plugin_version.note(f'credential refresh failed ({status}); run cadri login')}",
+            file=sys.stderr,
+        )
         return None
     try:
         write_token_slot(base, refreshed, account=account)
@@ -423,8 +436,11 @@ def stored_access_token(base: str, timeout: float, account: str | None = None) -
 
 
 def auth_headers(base: str, refresh_timeout: float = 5, account: str | None = None) -> dict[str, str]:
+    headers = plugin_version.headers()
     token = os.environ.get("CADRI_API_TOKEN") or stored_access_token(base, refresh_timeout, account=account)
-    return {"Authorization": f"Bearer {token}"} if token else {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
 
 
 OK = "ok"

@@ -29,6 +29,7 @@ import urllib.request
 from pathlib import Path
 
 from .. import auth
+from .. import version as plugin_version
 from ..secrets import redact
 from ..state import cadri_home, read_json, safe_part, write_json
 
@@ -231,7 +232,7 @@ def http_json(
     except urllib.error.HTTPError as exc:
         return exc.code, dict(exc.headers or {}), auth.parse_json(exc.read())
     except (OSError, ValueError) as exc:
-        raise MemoryFailure(f"could not reach {url}: {exc}") from exc
+        raise MemoryFailure(plugin_version.note(f"could not reach {url}: {exc}")) from exc
 
 
 @functools.lru_cache(maxsize=1)
@@ -261,6 +262,7 @@ def git(
         raise MemoryFailure("git is not installed; run `xcode-select --install`")
     header: list[str] = []
     if network:
+        header += ["-c", f"http.extraHeader={plugin_version.HEADER}: {plugin_version.reported()}"]
         token = auth.auth_headers(book.base, refresh_timeout=min(5.0, timeout)).get("Authorization")
         # A server in auth mode none needs no header; one that wants it answers 401.
         if token:

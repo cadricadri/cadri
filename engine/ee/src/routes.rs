@@ -173,7 +173,7 @@ async fn callback(
     let code = query.code.ok_or_else(|| bad_request("missing_code"))?;
     let session = workos.exchange_code(&code).await.map_err(|err| match err {
         WorkOsError::Api(code) => {
-            eprintln!("WorkOS code exchange rejected: {code}");
+            cadri_core::log_during_request(format!("WorkOS code exchange rejected: {code}"));
             bad_request(&code)
         }
         WorkOsError::Unavailable => workos_unavailable(),
@@ -388,7 +388,9 @@ async fn device_start(
         .map(Json)
         .map_err(|err| match err {
             WorkOsError::Api(code) => {
-                eprintln!("WorkOS device authorization rejected: {code}");
+                cadri_core::log_during_request(format!(
+                    "WorkOS device authorization rejected: {code}"
+                ));
                 ApiError::new(StatusCode::BAD_GATEWAY, code)
             }
             WorkOsError::Unavailable => workos_unavailable(),
@@ -435,7 +437,9 @@ async fn token_response(
         .verify(&session.access_token, false)
         .await
         .map_err(|err| {
-            eprintln!("WorkOS returned an access token that failed verification: {err:?}");
+            cadri_core::log_during_request(format!(
+                "WorkOS returned an access token that failed verification: {err:?}"
+            ));
             workos_unavailable()
         })?;
     workos.note_signup(&claims.sub).await;

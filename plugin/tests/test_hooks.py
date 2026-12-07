@@ -17,6 +17,7 @@ from support import PLUGIN, BooksTestCase
 
 from cadri import auth, capture, mcp, plans
 from cadri.hooks import adapters, core, run
+from cadri.version import reported as plugin_release
 from cadri.hooks.adapters.codex import patch_paths
 from cadri.memory import digests, edits, sync
 from cadri.state import Session
@@ -540,6 +541,7 @@ class CrashSafetyTests(HookTestCase):
                     self.assertEqual(self.hook(harness, event, {"session_id": "s"}).strip(), answer)
         log = (self.tmp / "home" / "hooks.log").read_text()
         self.assertIn("RuntimeError: boom", log)
+        self.assertIn(f"plugin={plugin_release()}", log)
 
     def test_invalid_json_and_unknown_harness_are_harmless(self):
         out = io.StringIO()

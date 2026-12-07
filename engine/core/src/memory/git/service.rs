@@ -847,7 +847,7 @@ impl MemoryService {
         let (commands, pack) = match split_pack(body) {
             Ok(split) => split,
             Err(err) => {
-                eprintln!("memory receive-pack: {err}");
+                crate::telemetry::log_during_request(format!("memory receive-pack: {err}"));
                 return Ok(ready(unpack_fail("invalid pack")));
             }
         };
@@ -878,7 +878,7 @@ impl MemoryService {
         }
         if !pack.is_empty() {
             if let Err(err) = index_pack(repo, pack) {
-                eprintln!("memory index-pack: {err}");
+                crate::telemetry::log_during_request(format!("memory index-pack: {err}"));
                 return Ok(ready(unpack_fail("index-pack failed")));
             }
         }
@@ -998,16 +998,22 @@ impl MemoryService {
             None,
             &[],
         ) {
-            eprintln!("memory checkpoint {seq} for {repo_id}: {err:?}");
+            crate::telemetry::log_during_request(format!(
+                "memory checkpoint {seq} for {repo_id}: {err:?}"
+            ));
             book.checkpointing.store(false, Ordering::SeqCst);
             return;
         }
         let service = self.clone();
         let repo_id = repo_id.to_string();
+        let plugin = crate::telemetry::plugin_for_log();
         std::thread::spawn(move || {
             let result = service.write_checkpoint(&repo_id, seq);
             if let Err(err) = result {
-                eprintln!("memory checkpoint {seq} for {repo_id}: {err:?}");
+                crate::telemetry::log_with(
+                    plugin.as_deref(),
+                    format!("memory checkpoint {seq} for {repo_id}: {err:?}"),
+                );
             }
             if let Ok(book) = service.book(&repo_id) {
                 book.checkpointing.store(false, Ordering::SeqCst);
@@ -1309,7 +1315,7 @@ fn loaded(book: &Book) -> Result<Arc<Snapshot>, Fail> {
 /// A durable store that cannot be loaded as written. Reported, never repaired.
 fn broken(message: impl Into<String>) -> Fail {
     let message = message.into();
-    eprintln!("memory store: {message}");
+    crate::telemetry::log_during_request(format!("memory store: {message}"));
     Fail::api(StatusCode::INTERNAL_SERVER_ERROR, message)
 }
 

@@ -16,6 +16,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PLUGIN))
+from cadri.version import reported as plugin_release  # noqa: E402
+
+
+def header(request: dict, name: str) -> str | None:
+    for key, value in request["headers"].items():
+        if key.lower() == name.lower():
+            return value
+    return None
+
+
 CLI = PLUGIN / "bin" / "cadri_cli.py"
 CAPTURE = [sys.executable, str(CLI), "hook", "claude"]
 LOGIN = CLI
@@ -122,6 +133,9 @@ class CaptureTests(PluginTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         [upload] = self.uploads()
         self.assertEqual(upload["headers"]["Authorization"], "Bearer secret")
+        self.assertEqual(header(upload, "X-Cadri-Plugin-Version"), plugin_release())
+        [beacon] = self.server.requests_to("/api/telemetry/plugin")
+        self.assertEqual(header(beacon, "X-Cadri-Plugin-Version"), plugin_release())
         self.assertEqual(upload["body"]["session_id"], "s1")
         self.assertEqual(upload["body"]["thread_id"], "s1")
         self.assertEqual(upload["body"]["harness"], "claude_code")

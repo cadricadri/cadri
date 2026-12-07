@@ -33,6 +33,7 @@ from . import mcp as mcp_server
 from .state import Session
 from .memory.layout import has_lessons
 from . import telemetry, update
+from . import version as plugin_version
 from .upload import post_session
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -69,10 +70,7 @@ def join_commit_message(parts: list[str] | None) -> str | None:
 
 
 def version() -> str:
-    try:
-        return (PLUGIN_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    except OSError:
-        return "source"
+    return plugin_version.current()
 
 
 # --- sign-in --------------------------------------------------------------------

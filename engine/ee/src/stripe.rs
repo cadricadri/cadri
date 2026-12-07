@@ -152,12 +152,12 @@ async fn stripe_request(
         request = request.header("Idempotency-Key", key);
     }
     let response = request.send().await.map_err(|err| {
-        eprintln!("Stripe {path} request failed: {err}");
+        cadri_core::log_during_request(format!("Stripe {path} request failed: {err}"));
         StripeError::Unavailable
     })?;
     let status = response.status();
     let bytes = response.bytes().await.map_err(|err| {
-        eprintln!("Stripe {path} response could not be read: {err}");
+        cadri_core::log_during_request(format!("Stripe {path} response could not be read: {err}"));
         StripeError::Unavailable
     })?;
     if !status.is_success() {
@@ -166,11 +166,11 @@ async fn stripe_request(
             .error
             .and_then(|detail| detail.code.or(detail.message))
             .unwrap_or_else(|| format!("http_{}", status.as_u16()));
-        eprintln!("Stripe {path} rejected the request: {code}");
+        cadri_core::log_during_request(format!("Stripe {path} rejected the request: {code}"));
         return Err(StripeError::Api(code));
     }
     serde_json::from_slice(&bytes).map_err(|err| {
-        eprintln!("Stripe {path} returned unexpected JSON: {err}");
+        cadri_core::log_during_request(format!("Stripe {path} returned unexpected JSON: {err}"));
         StripeError::Unavailable
     })
 }

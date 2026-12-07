@@ -22,6 +22,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+from . import version as plugin_version
 from .install import bundles
 from .state import LockTimeout, cadri_home, locked, write_text
 
@@ -41,11 +42,7 @@ def plugin_root() -> Path:
 
 
 def local_version() -> str:
-    try:
-        text = (plugin_root() / "VERSION").read_text(encoding="utf-8").strip()
-    except OSError:
-        return "source"
-    return text or "source"
+    return plugin_version.current()
 
 
 def parsed(value: str) -> tuple[int, int, int] | None:

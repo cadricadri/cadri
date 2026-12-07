@@ -12,6 +12,7 @@ import os
 import urllib.request
 
 from . import auth
+from . import version as plugin_version
 
 TIMEOUT_SECONDS = 1.0
 
@@ -24,7 +25,7 @@ def report(command: str, seconds: float) -> None:
     request = urllib.request.Request(
         url,
         data=body,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **plugin_version.headers()},
         method="POST",
     )
     try:

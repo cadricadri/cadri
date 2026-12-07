@@ -6,6 +6,10 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 
+/// Error text attached to the response so request logs can include it.
+#[derive(Clone)]
+pub(crate) struct ErrorMessage(pub String);
+
 /// Rendered as `{"error": message}` with `status`, plus `"paths"` when set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError {
@@ -50,11 +54,13 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let detail = self.message.clone();
         let body = match self.paths {
             Some(paths) => json!({ "error": self.message, "paths": paths }),
             None => json!({ "error": self.message }),
         };
         let mut response = (self.status, Json(body)).into_response();
+        response.extensions_mut().insert(ErrorMessage(detail));
         if let Some(headers) = self.headers {
             response.headers_mut().extend(*headers);
         }

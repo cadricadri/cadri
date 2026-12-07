@@ -131,7 +131,9 @@ pub(super) async fn apply_subscription_event(
     let Some((org_id, previous)) = existing else {
         record_event(&mut transaction, event_id, created).await?;
         timed("billing", transaction.commit()).await?;
-        eprintln!("Stripe customer {customer_id} does not match a Cadri team");
+        cadri_core::log_during_request(format!(
+            "Stripe customer {customer_id} does not match a Cadri team"
+        ));
         return Ok(ApplyResult::Ignored);
     };
     let apply_sql = statement(schema::BILLING_APPLY);

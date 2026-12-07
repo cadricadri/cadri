@@ -16,7 +16,7 @@ impl Fail {
 
     pub(super) fn git(detail: impl AsRef<str>) -> Self {
         let detail = detail.as_ref();
-        eprintln!("memory git: {detail}");
+        crate::telemetry::log_during_request(format!("memory git: {detail}"));
         Fail::Api(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("memory git failed: {detail}"),

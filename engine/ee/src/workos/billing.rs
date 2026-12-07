@@ -85,7 +85,7 @@ impl WorkOs {
             schema::sqlite_script(&schema::BILLING_EVENTS, true),
         );
         if let Err(err) = connection.execute_batch(&script) {
-            eprintln!("billing table setup failed: {err}");
+            cadri_core::log_during_request(format!("billing table setup failed: {err}"));
             return;
         }
         // Databases created before last_event_created existed.
@@ -94,14 +94,14 @@ impl WorkOs {
             connection.execute(&format!("ALTER TABLE billing ADD COLUMN {column}"), [])
         {
             if !err.to_string().contains("duplicate column") {
-                eprintln!("billing table setup failed: {err}");
+                cadri_core::log_during_request(format!("billing table setup failed: {err}"));
                 return;
             }
         }
         if let Err(err) = schema::check_sqlite(&connection, &schema::BILLING)
             .and_then(|_| schema::check_sqlite(&connection, &schema::BILLING_EVENTS))
         {
-            eprintln!("billing table setup failed: {err}");
+            cadri_core::log_during_request(format!("billing table setup failed: {err}"));
             return;
         }
         drop(connection);
@@ -212,7 +212,9 @@ impl WorkOs {
                     Ok(Some(cookie)) => refreshed = cookie,
                     Ok(None) => {}
                     Err(err) => {
-                        eprintln!("could not refresh the session after resuming billing: {err:?}");
+                        cadri_core::log_during_request(format!(
+                            "could not refresh the session after resuming billing: {err:?}"
+                        ));
                     }
                 }
             } else if subscription.status == "canceled" {
@@ -230,9 +232,9 @@ impl WorkOs {
                     Ok(Some(cookie)) => refreshed = cookie,
                     Ok(None) => {}
                     Err(err) => {
-                        eprintln!(
+                        cadri_core::log_during_request(format!(
                             "could not refresh the session after starting paid billing: {err:?}"
-                        );
+                        ));
                     }
                 }
             }
@@ -243,7 +245,10 @@ impl WorkOs {
         let seat_count = match self.active_member_count(&identity.org_id).await {
             Ok(count) => Some(count),
             Err(err) => {
-                eprintln!("could not count seats for {}: {err:?}", identity.org_id);
+                cadri_core::log_during_request(format!(
+                    "could not count seats for {}: {err:?}",
+                    identity.org_id
+                ));
                 None
             }
         };
@@ -578,7 +583,9 @@ impl WorkOs {
                     params![event.id, event.created],
                 )?;
                 transaction.commit()?;
-                eprintln!("Stripe customer {customer_id} does not match a Cadri team");
+                cadri_core::log_during_request(format!(
+                    "Stripe customer {customer_id} does not match a Cadri team"
+                ));
                 return Ok(EventWrite::Ignored);
             };
             let changed = transaction.execute(
@@ -704,7 +711,7 @@ fn stripe_error(err: StripeError) -> ApiError {
     match err {
         StripeError::Unavailable => ApiError::new(StatusCode::BAD_GATEWAY, "stripe_unavailable"),
         StripeError::Api(code) => {
-            eprintln!("Stripe rejected the request: {code}");
+            cadri_core::log_during_request(format!("Stripe rejected the request: {code}"));
             ApiError::new(StatusCode::BAD_GATEWAY, "stripe_rejected")
         }
     }
@@ -728,7 +735,7 @@ pub(crate) async fn record_signup(pool: &sqlx::PgPool, user_id: &str) -> Result<
 }
 
 pub(crate) fn db_error_message(err: impl std::fmt::Display) -> ApiError {
-    eprintln!("billing database error: {err}");
+    cadri_core::log_during_request(format!("billing database error: {err}"));
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "billing_unavailable")
 }
 

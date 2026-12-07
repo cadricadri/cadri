@@ -17,6 +17,7 @@ from unittest import mock
 from support import BASE, TOKEN, BooksTestCase, run_git
 
 from cadri import cli
+from cadri.version import reported as plugin_release
 from cadri.memory import books as bk
 from cadri.memory import edits, editapi, push, repair, sync
 from cadri.memory.layout import TEAM_LAYOUT, has_lessons
@@ -95,6 +96,8 @@ class BookTests(BooksTestCase):
         local, network = (call.args[0] for call in run.call_args_list)
         self.assertNotIn(f"http.extraHeader=Authorization: Bearer {TOKEN}", local)
         self.assertIn(f"http.extraHeader=Authorization: Bearer {TOKEN}", network)
+        self.assertNotIn("http.extraHeader=X-Cadri-Plugin-Version:", " ".join(local))
+        self.assertIn(f"http.extraHeader=X-Cadri-Plugin-Version: {plugin_release()}", network)
         self.write(self.team, "notes.md", "hello\n")
         self.assertEqual(push.push_book(self.team, caller(), "Add notes", log=Logs()), 0)
         for path in Path(os.environ["CADRI_HOME"]).rglob("*"):

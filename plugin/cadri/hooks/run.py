@@ -14,6 +14,7 @@ import time
 import traceback
 
 from ..state import cadri_home, log_path
+from ..version import note as plugin_note
 from . import adapters, core, events as ev
 from .events import EVENTS
 
@@ -23,7 +24,7 @@ def log(message: str) -> None:
         path = log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a", encoding="utf-8") as handle:
-            handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message.rstrip()}\n")
+            handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {plugin_note(message)}\n")
     except OSError:
         pass
 

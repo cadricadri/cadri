@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from . import auth, canvases, projects
+from . import version as plugin_version
 from .discover import cursor, opencode
 from .files import read_utf8
 from .upload import post_session
@@ -124,7 +125,7 @@ def upload(payload: dict) -> None:
     try:
         status, body = post_session(base, payload, UPLOAD_TIMEOUT_SECONDS, account=account)
     except (OSError, ValueError) as exc:
-        print(f"cadri: could not reach {base}: {exc}", file=sys.stderr)
+        print(f"cadri: {plugin_version.note(f'could not reach {base}: {exc}')}", file=sys.stderr)
         return
     if status in (200, 201):
         return
@@ -133,7 +134,10 @@ def upload(payload: dict) -> None:
         detail = "; open Cadri in the browser, create your team, then run cadri login"
     elif status in (401, 403):
         detail = "; run cadri login or set CADRI_API_TOKEN"
-    print(f"cadri: {base}/api/sessions returned {status}{detail}", file=sys.stderr)
+    print(
+        f"cadri: {plugin_version.note(f'{base}/api/sessions returned {status}{detail}')}",
+        file=sys.stderr,
+    )
 
 
 def capture(harness: str, event: dict) -> None:

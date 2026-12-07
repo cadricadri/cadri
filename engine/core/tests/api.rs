@@ -226,6 +226,26 @@ async fn metrics_record_http_and_page_load_without_raw_ids() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            "/api/telemetry/plugin",
+            &json!({ "command": "memory_push", "duration_ms": 12 }),
+            &[("x-cadri-plugin-version", "0.3.0")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            "/api/telemetry/plugin",
+            &json!({ "command": "memory_push", "duration_ms": 12 }),
+            &[("x-cadri-plugin-version", "user@example.com")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     let (status, body) = send_text(&app, get_request("/metrics", &[])).await;
     assert_eq!(status, StatusCode::OK);
@@ -234,7 +254,12 @@ async fn metrics_record_http_and_page_load_without_raw_ids() {
     assert!(body.contains("route=\"/api/sessions/{session_id}\""));
     assert!(body.contains("cadri_plugin_duration_seconds_bucket"));
     assert!(body.contains("command=\"memory_push\""));
+    assert!(body.contains("cadri_plugin_requests_total"));
+    assert!(body.contains("version=\"0.3.0\""));
+    assert!(body.contains("version=\"unknown\""));
+    assert!(body.contains("version=\"other\""));
     assert!(!body.contains("secret-session"));
+    assert!(!body.contains("user@example.com"));
 }
 
 #[tokio::test]

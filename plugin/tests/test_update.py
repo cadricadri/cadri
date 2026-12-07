@@ -240,3 +240,14 @@ class UpdateTests(unittest.TestCase):
         self.assertIn("updated 0.1.0 → 0.1.1", message)
         self.assertFalse(update.check_due())
         self.assertEqual(cadri_home(), self.cadri)
+
+
+class ReleaseTagTests(unittest.TestCase):
+    def test_the_header_is_the_release_tag(self):
+        from cadri.version import current, header_value, reported
+
+        self.assertEqual(header_value("0.3.0"), "0.3.0")
+        self.assertEqual(header_value("source"), "source")
+        self.assertEqual(header_value("user@example.com"), "source")
+        self.assertEqual(header_value("0.3.0\n"), "source")
+        self.assertEqual(reported(), header_value(current()))

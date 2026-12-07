@@ -482,7 +482,7 @@ impl WorkOs {
                 jwks.fetched_at = Some(Instant::now());
             }
             Err(err) => {
-                eprintln!("WorkOS JWKS fetch failed: {err}");
+                cadri_core::log_during_request(format!("WorkOS JWKS fetch failed: {err}"));
                 return Err(TokenError::Unavailable);
             }
         }
@@ -552,7 +552,7 @@ impl WorkOs {
         let body: Value = match response {
             Ok(response) => response.json().await.ok()?,
             Err(err) => {
-                eprintln!("WorkOS lookup {path} failed: {err}");
+                cadri_core::log_during_request(format!("WorkOS lookup {path} failed: {err}"));
                 return None;
             }
         };
@@ -1165,13 +1165,13 @@ impl WorkOs {
                 &cadri_core::schema::SEEN_USERS,
                 true,
             )) {
-                eprintln!("signup table setup failed: {err}");
+                cadri_core::log_during_request(format!("signup table setup failed: {err}"));
                 return;
             }
             if let Err(err) =
                 cadri_core::schema::check_sqlite(&connection, &cadri_core::schema::SEEN_USERS)
             {
-                eprintln!("signup table setup failed: {err}");
+                cadri_core::log_during_request(format!("signup table setup failed: {err}"));
                 return;
             }
         }
@@ -1190,7 +1190,7 @@ impl WorkOs {
             match billing::record_signup(pool, user_id).await {
                 Ok(true) => cadri_core::observe_signup(),
                 Ok(false) => {}
-                Err(err) => eprintln!("signup count failed: {err:?}"),
+                Err(err) => cadri_core::log_during_request(format!("signup count failed: {err:?}")),
             }
             return;
         }
@@ -1408,7 +1408,7 @@ fn workos_call(err: WorkOsError) -> ApiError {
     match err {
         WorkOsError::Unavailable => workos_unavailable(),
         WorkOsError::Api(code) => {
-            eprintln!("WorkOS rejected the request: {code}");
+            cadri_core::log_during_request(format!("WorkOS rejected the request: {code}"));
             match code.as_str() {
                 "user_already_organization_member" => {
                     ApiError::new(StatusCode::CONFLICT, "already_member")
@@ -1430,7 +1430,7 @@ fn token_error(err: TokenError) -> ApiError {
 }
 
 fn unavailable(what: &str, err: impl Display) -> WorkOsError {
-    eprintln!("WorkOS {what} request failed: {err}");
+    cadri_core::log_during_request(format!("WorkOS {what} request failed: {err}"));
     WorkOsError::Unavailable
 }
 

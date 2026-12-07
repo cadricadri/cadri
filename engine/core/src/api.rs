@@ -275,7 +275,7 @@ async fn not_found() -> ApiError {
 async fn healthz(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let unavailable = || ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
     state.db.check().await.map_err(|err| {
-        eprintln!("health check failed: {err}");
+        crate::telemetry::log_during_request(format!("health check failed: {err}"));
         unavailable()
     })?;
     Ok(Json(json!({ "status": "ok" })))
@@ -928,7 +928,10 @@ async fn commits_by_session(
         let commits = match blocking(move || service.read_log(&repo_id)).await {
             Ok(commits) => commits,
             Err(err) => {
-                eprintln!("memory log for {book} unavailable: {}", err.message);
+                crate::telemetry::log_during_request(format!(
+                    "memory log for {book} unavailable: {}",
+                    err.message
+                ));
                 continue;
             }
         };
