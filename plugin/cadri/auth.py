@@ -10,25 +10,36 @@ accounts:
 Known accounts (email, org) also live in accounts.json next to credentials.
 A sign-in a hook started but the user has not approved yet lives in
 pending-login.json next to it, so every hook in every session shows the same code.
+
+Refresh tokens are single-use. Hooks, the MCP server, and the CLI run at the same
+time, so every change to credentials.json, and every refresh, holds
+credentials.lock. A refresh re-reads the slot under that lock and keeps a token
+another process already rotated instead of spending the old one again.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Iterator
 
 from . import version as plugin_version
+from .state import LockTimeout, locked
 
 DEFAULT_URL = "https://app.cadri.io"
 REFRESH_MARGIN_SECONDS = 60
 DEFAULT_PORTS = {"http": 80, "https": 443}
+# A writer that is not refreshing finishes in milliseconds; a refresh waits on the network.
+LOCK_SECONDS = 10.0
 
 
 class AuthFailure(Exception):
@@ -79,6 +90,36 @@ def credentials_path() -> Path:
     return Path.home() / ".config" / "cadri" / "credentials.json"
 
 
+_held = threading.local()
+_thread_lock = threading.RLock()
+
+
+@contextlib.contextmanager
+def credentials_lock(timeout: float = LOCK_SECONDS) -> Iterator[None]:
+    """Hold credentials.lock. Re-entrant within one thread; raises LockTimeout."""
+    depth = getattr(_held, "depth", 0)
+    if depth:
+        _held.depth = depth + 1
+        try:
+            yield
+        finally:
+            _held.depth -= 1
+        return
+    if not _thread_lock.acquire(timeout=timeout):
+        raise LockTimeout(str(credentials_path()))
+    try:
+        path = credentials_path().with_name("credentials.lock")
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with locked(path, timeout=timeout):
+            _held.depth = 1
+            try:
+                yield
+            finally:
+                _held.depth = 0
+    finally:
+        _thread_lock.release()
+
+
 def load_credentials() -> dict:
     try:
         with open(credentials_path(), encoding="utf-8") as handle:
@@ -112,12 +153,13 @@ def save_credentials(data: dict) -> None:
 
 
 def update_entry(base: str, entry: dict | None) -> None:
-    data = load_credentials()
-    if entry is None:
-        data.pop(base, None)
-    else:
-        data[base] = entry
-    save_credentials(data)
+    with credentials_lock():
+        data = load_credentials()
+        if entry is None:
+            data.pop(base, None)
+        else:
+            data[base] = entry
+        save_credentials(data)
 
 
 def accounts_path() -> Path:
@@ -217,25 +259,25 @@ def list_accounts(base: str | None = None) -> list[dict]:
 
 def use_account(base: str, selector: str) -> dict:
     """Make `selector` (user id or email) the active account for `base`."""
-    data = load_credentials()
-    entry = data.get(base)
-    if not isinstance(entry, dict) or not isinstance(entry.get("accounts"), dict):
-        raise AuthFailure(f"no multi-account credentials for {base}; run cadri login")
-    accounts = entry["accounts"]
-    match = None
-    needle = selector.strip().lower()
-    for user_id, tokens in accounts.items():
-        if not isinstance(tokens, dict):
-            continue
-        email = str(tokens.get("email") or "").lower()
-        if user_id == selector or user_id.lower() == needle or email == needle:
-            match = user_id
-            break
-    if match is None:
-        raise AuthFailure(f"no saved account matching {selector!r} for {base}")
-    entry = {**entry, "active_account": match}
-    data[base] = entry
-    save_credentials(data)
+    with credentials_lock():
+        data = load_credentials()
+        entry = data.get(base)
+        if not isinstance(entry, dict) or not isinstance(entry.get("accounts"), dict):
+            raise AuthFailure(f"no multi-account credentials for {base}; run cadri login")
+        accounts = entry["accounts"]
+        match = None
+        needle = selector.strip().lower()
+        for user_id, tokens in accounts.items():
+            if not isinstance(tokens, dict):
+                continue
+            email = str(tokens.get("email") or "").lower()
+            if user_id == selector or user_id.lower() == needle or email == needle:
+                match = user_id
+                break
+        if match is None:
+            raise AuthFailure(f"no saved account matching {selector!r} for {base}")
+        data[base] = {**entry, "active_account": match}
+        save_credentials(data)
     tokens = accounts[match]
     remember_account(
         base,
@@ -288,27 +330,44 @@ def token_slot(base: str, account: str | None = None) -> dict | None:
     return None
 
 
-def write_token_slot(base: str, tokens: dict, account: str | None = None) -> None:
-    """Update tokens for the active (or named) account, preserving multi-account shape."""
-    data = load_credentials()
-    entry = data.get(base)
-    if isinstance(entry, dict) and isinstance(entry.get("accounts"), dict):
-        accounts = dict(entry["accounts"])
-        wanted = resolve_account_id(base, account) or entry.get("active_account")
-        if not isinstance(wanted, str) or wanted not in accounts:
-            if len(accounts) == 1:
-                wanted = next(iter(accounts))
-            else:
-                data[base] = tokens
-                save_credentials(data)
-                return
-        previous = accounts.get(wanted) if isinstance(accounts.get(wanted), dict) else {}
-        accounts[wanted] = {**previous, **tokens}
-        data[base] = {**entry, "accounts": accounts, "active_account": wanted}
+def slot_account(entry: dict, base: str, account: str | None = None, refresh_token: str | None = None) -> str | None:
+    """The account key in a multi-account entry that `token_slot` would use, or that holds `refresh_token`."""
+    accounts = entry.get("accounts")
+    if not isinstance(accounts, dict) or not accounts:
+        return None
+    if refresh_token:
+        for user_id, tokens in accounts.items():
+            if isinstance(tokens, dict) and tokens.get("refresh_token") == refresh_token:
+                return user_id
+    wanted = resolve_account_id(base, account) or entry.get("active_account")
+    if isinstance(wanted, str) and isinstance(accounts.get(wanted), dict):
+        return wanted
+    if len(accounts) == 1:
+        return next(iter(accounts))
+    return None
+
+
+def write_token_slot(base: str, tokens: dict, account: str | None = None, spent: str | None = None) -> None:
+    """Update tokens for one account, keeping the multi-account shape and the active account.
+
+    `spent` is the refresh token these tokens replace; it finds the account that was refreshed.
+    """
+    with credentials_lock():
+        data = load_credentials()
+        entry = data.get(base)
+        if isinstance(entry, dict) and isinstance(entry.get("accounts"), dict) and entry["accounts"]:
+            wanted = slot_account(entry, base, account, spent)
+            if wanted is None:
+                # Several accounts and none identifiable: replacing the entry would sign out the rest.
+                raise OSError(f"cannot tell which saved account to update for {base}; run cadri login")
+            accounts = dict(entry["accounts"])
+            previous = accounts.get(wanted) if isinstance(accounts.get(wanted), dict) else {}
+            accounts[wanted] = {**previous, **tokens}
+            active = entry.get("active_account") if entry.get("active_account") in accounts else wanted
+            data[base] = {**entry, "accounts": accounts, "active_account": active}
+        else:
+            data[base] = tokens
         save_credentials(data)
-        return
-    data[base] = tokens
-    save_credentials(data)
 
 
 def save_login(base: str, tokens: dict, identity: dict | None = None) -> None:
@@ -317,22 +376,23 @@ def save_login(base: str, tokens: dict, identity: dict | None = None) -> None:
     if not isinstance(user_id, str) or not user_id:
         update_entry(base, tokens)
         return
-    data = load_credentials()
-    entry = data.get(base)
-    accounts: dict = {}
-    if isinstance(entry, dict) and isinstance(entry.get("accounts"), dict):
-        accounts = dict(entry["accounts"])
-    elif isinstance(entry, dict) and entry.get("access_token"):
-        # Legacy single-slot credentials lose their unnamed home when a named account lands.
-        pass
-    accounts[user_id] = {
-        **tokens,
-        "user_id": user_id,
-        "email": identity.get("email") if identity else None,
-        "org_id": identity.get("org_id") if identity else None,
-    }
-    data[base] = {"active_account": user_id, "accounts": accounts}
-    save_credentials(data)
+    with credentials_lock():
+        data = load_credentials()
+        entry = data.get(base)
+        accounts: dict = {}
+        if isinstance(entry, dict) and isinstance(entry.get("accounts"), dict):
+            accounts = dict(entry["accounts"])
+        elif isinstance(entry, dict) and entry.get("access_token"):
+            # Legacy single-slot credentials lose their unnamed home when a named account lands.
+            pass
+        accounts[user_id] = {
+            **tokens,
+            "user_id": user_id,
+            "email": identity.get("email") if identity else None,
+            "org_id": identity.get("org_id") if identity else None,
+        }
+        data[base] = {"active_account": user_id, "accounts": accounts}
+        save_credentials(data)
     remember_account(base, identity or {"user_id": user_id})
 
 
@@ -396,32 +456,72 @@ def token_entry(body: dict, previous: dict | None = None) -> dict | None:
     return {"access_token": access, "refresh_token": refresh, "expires_at": expires_at}
 
 
+def fresh(entry: dict | None) -> bool:
+    expires_at = entry.get("expires_at") if isinstance(entry, dict) else None
+    return isinstance(expires_at, (int, float)) and expires_at - time.time() > REFRESH_MARGIN_SECONDS
+
+
+REFRESHED = "refreshed"
+REJECTED = "rejected"
+UNREACHABLE = "unreachable"
+BUSY = "busy"
+
+
+def refresh_once(base: str, entry: dict, timeout: float, account: str | None = None) -> tuple[str, dict | None, str]:
+    """Refresh `entry` with every other process on this machine in line.
+
+    Returns (outcome, tokens, detail). REFRESHED carries the tokens to use, which may be
+    ones another process saved while this one waited. REJECTED means the server refused
+    the refresh token, UNREACHABLE that it could not be asked, BUSY that another process
+    held the lock for longer than `timeout`.
+    """
+    try:
+        with credentials_lock(timeout=timeout + 1):
+            current = token_slot(base, account=account)
+            if isinstance(current, dict) and current.get("access_token"):
+                if current.get("access_token") != entry.get("access_token") and fresh(current):
+                    return REFRESHED, current, "saved by another process"
+                entry = current
+            refresh = entry.get("refresh_token")
+            if not isinstance(refresh, str) or not refresh:
+                return REJECTED, None, "no refresh token"
+            try:
+                status, body = post_json(f"{base}/auth/refresh", {"refresh_token": refresh}, timeout)
+            except (OSError, ValueError) as exc:
+                return UNREACHABLE, None, str(exc)
+            refreshed = token_entry(body, entry) if status == 200 else None
+            if refreshed is None:
+                return (UNREACHABLE if status >= 500 else REJECTED), None, f"HTTP {status}"
+            try:
+                write_token_slot(base, refreshed, account=account, spent=refresh)
+            except OSError as exc:
+                print(f"cadri: could not save refreshed credentials: {exc}", file=sys.stderr)
+            return REFRESHED, refreshed, ""
+    except LockTimeout:
+        return BUSY, None, "another Cadri process is refreshing"
+
+
 def refresh_entry(base: str, entry: dict, timeout: float, account: str | None = None) -> dict | None:
-    refresh = entry.get("refresh_token")
-    if not isinstance(refresh, str) or not refresh:
-        print("cadri: no refresh token; run cadri login", file=sys.stderr)
-        return None
     from . import health
 
-    try:
-        status, body = post_json(f"{base}/auth/refresh", {"refresh_token": refresh}, timeout)
-    except (OSError, ValueError) as exc:
-        print(f"cadri: {plugin_version.note(f'could not refresh credentials: {exc}')}", file=sys.stderr)
+    outcome, tokens, detail = refresh_once(base, entry, timeout, account=account)
+    if outcome == REFRESHED:
+        return tokens
+    if outcome == BUSY:
+        print(f"cadri: {detail}; using the saved token", file=sys.stderr)
+    elif detail == "no refresh token":
+        print("cadri: no refresh token; run cadri login", file=sys.stderr)
+    elif not detail.startswith("HTTP "):
+        print(f"cadri: {plugin_version.note(f'could not refresh credentials: {detail}')}", file=sys.stderr)
         health.report(base, "refresh", None, "network")
-        return None
-    refreshed = token_entry(body, entry) if status == 200 else None
-    if refreshed is None:
+    else:
+        status = int(detail.removeprefix("HTTP "))
         print(
             f"cadri: {plugin_version.note(f'credential refresh failed ({status}); run cadri login')}",
             file=sys.stderr,
         )
         health.report(base, "refresh", status, "server_error" if status >= 500 else "refresh_failed")
-        return None
-    try:
-        write_token_slot(base, refreshed, account=account)
-    except OSError as exc:
-        print(f"cadri: could not save refreshed credentials: {exc}", file=sys.stderr)
-    return refreshed
+    return None
 
 
 def stored_access_token(base: str, timeout: float, account: str | None = None) -> str | None:
@@ -436,6 +536,10 @@ def stored_access_token(base: str, timeout: float, account: str | None = None) -
         refreshed = refresh_entry(base, entry, timeout, account=account)
         if refreshed is not None:
             return refreshed["access_token"]
+        # Another process may have refreshed while this one failed or waited.
+        latest = token_slot(base, account=account)
+        if isinstance(latest, dict) and isinstance(latest.get("access_token"), str) and latest["access_token"]:
+            return latest["access_token"]
     return token
 
 
@@ -466,14 +570,12 @@ def check(base: str, timeout: float, account: str | None = None) -> str:
     refresh = entry.get("refresh_token")
     if not isinstance(refresh, str) or not refresh:
         return EXPIRED if expires_at <= time.time() else OK
-    try:
-        status, body = post_json(f"{base}/auth/refresh", {"refresh_token": refresh}, timeout)
-    except (OSError, ValueError):
+    outcome, _, _ = refresh_once(base, entry, timeout, account=account)
+    if outcome == REJECTED:
+        return EXPIRED
+    if outcome == UNREACHABLE:
         return OFFLINE
-    refreshed = token_entry(body, entry) if status == 200 else None
-    if refreshed is None:
-        return OFFLINE if status >= 500 else EXPIRED
-    write_token_slot(base, refreshed, account=account)
+    # BUSY: the process holding the lock is refreshing this same token.
     return OK
 
 

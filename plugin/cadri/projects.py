@@ -287,7 +287,8 @@ def unbound_guidance(cwd: str | Path | None) -> str | None:
     if unbound_skipped_recently(root, remote):
         return None
     return (
-        f"This repo ({root}) is not linked to a Cadri project, so sessions stay local. "
-        "Follow the cadri-project-link skill (or run `cadri project link --create`) to create or "
-        "attach a project, or `cadri project skip` to stop this reminder for a while."
+        f"This repo ({root}) is not linked to a Cadri project. Its sessions still upload, but only "
+        "this user can see them and team memory is off for it. Follow the cadri-project-link skill "
+        "(or run `cadri project link --create`) to create or attach a project, or `cadri project skip` "
+        "to stop this reminder for a while."
     )

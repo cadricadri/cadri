@@ -31,7 +31,7 @@ Otherwise:
    - Every agent it lists should show where its hooks went. Report any that say "not installed" and why.
    - If Codex is listed, tell the user to open Codex, type `/hooks`, and trust the Cadri hooks.
    - If the Cursor line says `cadri memory` is on the command allowlist, tell the user that once: memory commands run without an approval card, including in the background. That file replaces the command allowlist in Cursor Settings. If the line instead says to add `cadri memory` yourself, tell them that once, in the place it names. It is the only Cursor approval Cadri asks for. If the line mentions `agent login` / `CURSOR_API_KEY`, tell them once that desktop Cursor sign-in does not authorize the `agent` CLI used for scripted turns.
-   - Local init (`cadri init --local` from a git repo) creates and links a team-visibility project for that tree when none is bound yet, then clones the books. Hosted init still asks before creating a project.
+   - Local init (`cadri init --local` from a git repo) creates and links a team-visibility project for that tree when none is bound yet, then clones the books. Hosted init never creates a project: when the repo is not linked it clones only the personal book and says `Next: link this repo`. Sessions upload either way; linking decides who can see them and turns on team memory. Do step 5's **Projects** choice before seeding or joining.
    - If memory was skipped because git is missing, or init says the books were not cloned, explain that git is Cadri's memory storage and ask the user to run `xcode-select --install` when git is missing. Then run `cadri memory clone` and `cadri memory clone --scope personal`. Do not seed or join until both clones exist.
    - If init says to create your team in the Cadri browser app: open https://app.cadri.io (not the install docs). Sign in if needed, **Name your team** when prompted, then re-run `cadri init` here. Do not treat the InstallGate copy-prompt screen as team creation — that screen only appears after a team exists.
 4. Tell the user their sessions are showing up on the Sessions page, and print the link: https://app.cadri.io/sessions . The page opens as soon as this person's sessions arrive. Memory work continues after that.
@@ -53,7 +53,8 @@ Otherwise:
 
    Then create/link with
    `cadri project link --create --name "…" --visibility team|private`
-   (from that repo’s directory) so uploads go only into that project.
+   (from that repo’s directory). That re-sends the repo's sessions into the project,
+   clones the team book, and prints which memory skill comes next.
 
    Explain that Cadri briefs each chosen git root and learns only from sessions
    that match that project. When `cadri init` names `cadri-memory-join`, also say

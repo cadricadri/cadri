@@ -15,8 +15,11 @@ that repo’s `architecture.md`). Session field details:
 - **Billing:** seats only. Soft cap **50 projects / team**.
 - **Memory:** one **team book per project**; one **personal book per account**.
 - **Sessions** store `project_id`, `cwd`, `git_remote`, `git_root`. Seed/upload
-  only sessions that match the chosen project. Unbound live sessions prompt
-  create / attach / skip (hooks stay non-blocking).
+  only sessions that match the chosen project. A session from an unlinked repo
+  still uploads, with no project: only its uploader can see it. Hooks prompt
+  create / attach / skip without blocking, and linking re-sends the repo's
+  sessions so the engine attaches them to the project. Uploading never waits on
+  a project link (see [onboarding.md](onboarding.md)).
 - Session attach/move UI is later. Team memory always requires a project (no
   org-level team book).
 

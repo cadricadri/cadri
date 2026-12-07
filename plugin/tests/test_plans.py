@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import sys
 import tempfile
 import unittest
@@ -173,6 +174,35 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan["source"], "file")
         self.assertEqual(plan["overview"], "The accepted version.")
         self.assertIn("before accepting", plan["body"])
+
+    def test_any_json_shape_is_read_without_raising(self):
+        # Harnesses add fields without notice. A Stop hook that raises on one loses the turn.
+        from cadri import canvases
+
+        rng = random.Random(7)
+        keys = ["type", "name", "tool", "input", "arguments", "state", "content", "message", "plan", "path", "contents", "patch"]
+        names = ["tool_use", "tool", "function_call", "CreatePlan", "Write", "apply_patch", "ExitPlanMode"]
+
+        def value(depth: int):
+            kind = rng.randrange(8 if depth < 4 else 5)
+            if kind == 0:
+                return None
+            if kind == 1:
+                return rng.choice([True, 0, -1, 2.5])
+            if kind == 2:
+                return rng.choice(names + ["# Plan\n" + "x" * 90, "*** Add File: a.plan.md\n+# T\n+" + "y" * 90])
+            if kind == 3:
+                return "/home/u/.cursor/plans/p.plan.md"
+            if kind == 4:
+                return json.dumps({"plan": "# Plan\n" + "z" * 90})
+            if kind in (5, 6):
+                return {rng.choice(keys): value(depth + 1) for _ in range(rng.randrange(1, 5))}
+            return [value(depth + 1) for _ in range(rng.randrange(0, 4))]
+
+        for _ in range(3000):
+            blob = "\n".join(json.dumps(value(0)) for _ in range(rng.randrange(1, 4)))
+            plans.extract(blob)
+            canvases.extract(blob)
 
     def test_a_seen_plan_is_not_returned_again(self):
         found = [{"title": "Checkout", "body": PLAN, "source": "CreatePlan"}]

@@ -179,6 +179,12 @@ class ClaudeTests(HookTestCase):
         with mock.patch.object(plans, "extract", side_effect=TypeError("unhashable type: 'dict'")):
             self.hook("claude", "stop", {"session_id": "c1", "transcript_path": str(transcript)})
         self.assertEqual(len(self.uploads), 1)
+        [(_, digest)] = digests.pending()
+        self.assertEqual(digest["prompt"], "Why do billing retries hit the rate limits?")
+        self.assertFalse(digest.get("plans"))
+        log = (Path(os.environ["CADRI_HOME"]) / "hooks.log").read_text(encoding="utf-8")
+        self.assertIn("could not find plans", log)
+        self.assertNotIn("hook failed", log)
 
     def test_the_search_tool_answers_over_mcp(self):
         self.start()

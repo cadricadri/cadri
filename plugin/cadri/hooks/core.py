@@ -17,9 +17,10 @@ from __future__ import annotations
 
 import shlex
 import time
+import traceback
 from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, TypeVar
 
 from .. import auth, canvases, capture, health, plans, projects, state, update
 from ..memory import books as bk
@@ -33,6 +34,7 @@ AUTH_SECONDS = 1.0
 STATE_KEEP_SECONDS = 14 * 24 * 60 * 60
 
 Job = Callable[[], object]
+T = TypeVar("T")
 
 
 @dataclass
@@ -327,6 +329,17 @@ def response(inp: HookInput, adapter: Adapter) -> Result:
 # --- stop and compaction ------------------------------------------------------------
 
 
+def optional(what: str, step: Callable[[], T], default: T) -> T:
+    """Run a Stop step the upload and the digest can do without; log a failure and go on."""
+    try:
+        return step()
+    except Exception:  # noqa: BLE001
+        from .run import log
+
+        log(f"stop: could not {what}; continuing without it:\n{traceback.format_exc()}")
+        return default
+
+
 def upload_job(inp: HookInput, adapter: Adapter) -> Job:
     return lambda: capture.capture(adapter.capture_name, inp.raw)
 
@@ -356,10 +369,12 @@ def stop(inp: HookInput, adapter: Adapter) -> Result:
                 for record in edits.by_session(book, inp.session_id)
                 if record.at >= started
             ]
-            transcript = capture.transcript_text(adapter.capture_name, inp.raw)
-            found = plans.overlay(plans.extract(transcript), Path.home())
+            transcript = optional("read the transcript", lambda: capture.transcript_text(adapter.capture_name, inp.raw), "")
+            found = optional("find plans", lambda: plans.overlay(plans.extract(transcript), Path.home()), [])
             fresh, seen = plans.select_new(found, list(data.get("seen_plan_hashes") or []))
-            found_canvases = canvases.overlay(canvases.extract(transcript), Path.home())
+            found_canvases = optional(
+                "find canvases", lambda: canvases.overlay(canvases.extract(transcript), Path.home()), []
+            )
             fresh_canvases, seen_canvases = canvases.select_new(
                 found_canvases, list(data.get("seen_canvas_hashes") or [])
             )

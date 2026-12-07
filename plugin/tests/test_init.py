@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from test_plugin import FakeCadri
-from support import FIXTURE_REMOTE, BooksTestCase
+from support import FIXTURE_REMOTE, BooksTestCase, run_git
 
 from cadri import cli
 from cadri import projects
@@ -129,6 +129,22 @@ class InitTests(InitHarness, BooksTestCase):
         self.assertNotIn("Next: follow the cadri-memory-seed", out)
         self.assertIn("uploaded 1 sessions", out)
 
+    def test_init_in_an_unlinked_repo_clones_personal_and_asks_to_link(self):
+        repo = self.tmp / "unlinked"
+        repo.mkdir()
+        run_git(repo, "init", "--quiet", "-b", "main")
+        previous = Path.cwd()
+        os.chdir(repo)
+        self.addCleanup(os.chdir, previous)
+        code, out, err = self.cadri("init", "--url", self.server.url)
+        self.assertEqual(code, 0, err + out)
+        self.assertIn("uploaded 1 sessions", out)
+        self.assertIn("Memory: cloned your personal book", out)
+        self.assertIn("not linked to one yet", out)
+        self.assertIn("cadri project link --create", out)
+        self.assertNotIn("cadri-memory-seed", out)
+        self.assertNotIn("clone both books", out)
+
     def test_init_installs_uploads_clones_and_names_the_seed_skill(self):
         code, out, err = self.init()
         self.assertEqual(err, "", err)
@@ -184,6 +200,37 @@ class LocalInitCreatesProject(InitHarness, BooksTestCase):
         posts = self.server.requests_to("/api/projects")
         self.assertTrue(posts)
         self.assertEqual(posts[0]["body"]["visibility"], "team")
+
+
+class LinkJoinsTheTeamsProject(InitHarness, BooksTestCase):
+    def setUp(self):
+        super().setUp()
+        projects.save_bindings([])
+        self.server.gets["/api/projects"] = (
+            200,
+            [{"project_id": self.project_id, "name": "fixture", "visibility": "team", "git_remote": FIXTURE_REMOTE}],
+        )
+
+    def assert_linked_to_existing(self, *argv: str) -> None:
+        code, out, err = self.cadri("project", "link", *argv)
+        self.assertEqual(code, 0, err or out)
+        self.assertIn(f"found project {self.project_id}", out)
+        self.assertEqual([r for r in self.server.requests_to("/api/projects") if r["method"] == "POST"], [])
+        binding = projects.resolve_from_cwd(self.work, url=self.server.url)
+        self.assertEqual(binding["project_id"], self.project_id)
+        self.assertIn("Next: follow the cadri-memory-seed skill.", out)
+
+    def test_link_without_flags_joins_the_project_for_this_remote(self):
+        self.assert_linked_to_existing()
+
+    def test_link_create_joins_instead_of_failing_on_a_taken_remote(self):
+        self.assert_linked_to_existing("--create", "--name", "dup", "--visibility", "private")
+
+    def test_link_without_flags_and_no_project_says_how_to_create_one(self):
+        self.server.gets["/api/projects"] = (200, [])
+        code, _out, err = self.cadri("project", "link")
+        self.assertEqual(code, 1)
+        self.assertIn("--create", err)
 
 
 class InitJoinsAnExistingBook(InitHarness, BooksTestCase):

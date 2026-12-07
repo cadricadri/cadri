@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.request
 import webbrowser
 from pathlib import Path
 
@@ -306,6 +307,18 @@ def start_local_engine() -> None:
     raise CliError(f"the engine did not become ready. Log: {log}")
 
 
+TEAM_NEEDS_PROJECT = (
+    "The team book belongs to a project, and this repo is not linked to one yet. "
+    "Sessions from it still upload, visible only to you."
+)
+LINK_NEXT = (
+    "Next: link this repo to a Cadri project before seeding or joining memory. Follow the "
+    "cadri-project-link skill: ask the user for a display name and whether the project is `team` "
+    "or `private`, then run `cadri project link --create --name \"…\" --visibility team|private` "
+    "from the repo. That clones the team book and prints which memory skill to follow."
+)
+
+
 def clone_books(url: str | None, project_id: str | None = None) -> tuple[str, bool | None]:
     """Clone both books.
 
@@ -323,17 +336,23 @@ def clone_books(url: str | None, project_id: str | None = None) -> tuple[str, bo
     team_path: Path | None = None
     user_path: Path | None = None
     error: bk.MemoryFailure | None = None
-    try:
-        for scope in ("team", "personal"):
+    # The personal book never depends on a project; a missing team book must not stop it.
+    for scope in ("team", "personal") if project_id else ("personal",):
+        try:
             book = bk.open_book(scope, url, project_id=project_id)
             bk.ensure_clone(book)
-            paths.append(str(book.path))
-            if scope == "team":
-                team_path = book.path
-            else:
-                user_path = book.path
-    except bk.MemoryFailure as exc:
-        error = exc
+        except bk.MemoryFailure as exc:
+            error = error or exc
+            continue
+        paths.append(str(book.path))
+        if scope == "team":
+            team_path = book.path
+        else:
+            user_path = book.path
+    if not project_id:
+        if paths:
+            return (f"Memory: cloned your personal book to {paths[0]}. {TEAM_NEEDS_PROJECT}", None)
+        return (f"Memory: not cloned ({error}). {TEAM_NEEDS_PROJECT}", None)
     if not paths:
         return (f"Memory: not cloned ({error}); run `cadri memory clone` later", None)
     joining = team_path is not None and has_lessons(team_path)
@@ -447,16 +466,14 @@ def cmd_init(args: argparse.Namespace) -> int:
     )
     if summary["by_harness"]:
         print("  " + ", ".join(f"{HARNESS_NAMES[k]} {v}" for k, v in summary["by_harness"].items()))
-    if cwd_root is not None and project_id is None:
-        print(
-            "No Cadri project linked for this repo yet. "
-            "Run `cadri project link --create` (or follow cadri-project-link) before seeding memory."
-        )
     cloned, joining = clone_books(args.url, project_id=project_id)
     print(cloned)
     print(format_repo_choice(choose_repo(roots_for_sessions(chosen), Path.cwd())))
     if "codex" in harnesses:
         print("Codex runs new hooks only after you trust them: open Codex, type /hooks, and trust the Cadri hooks.")
+    if project_id is None:
+        print(LINK_NEXT)
+        return 0
     print(memory_time_warning(joining))
     print(next_memory_step(joining))
     return 0
@@ -590,6 +607,18 @@ def cmd_show(args: argparse.Namespace) -> int:
     raise CliError(f"no local session {args.thread_id}; list them with cadri discover")
 
 
+def team_projects(base: str) -> list[dict]:
+    """The projects this account can see on its team. Raises OSError or ValueError."""
+    request = urllib.request.Request(
+        f"{base}/api/projects",
+        headers={"Accept": "application/json", **auth.auth_headers(base)},
+        method="GET",
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        rows = json.loads(response.read() or b"[]")
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
 def cmd_project(args: argparse.Namespace) -> int:
     from . import projects as project_mod
 
@@ -600,28 +629,17 @@ def cmd_project(args: argparse.Namespace) -> int:
                 f"{row.get('project_id')}\t{row.get('name') or ''}\t"
                 f"{row.get('git_remote') or row.get('git_root') or ''}"
             )
-        import urllib.error
-        import urllib.request
-
-        request = urllib.request.Request(
-            f"{base}/api/projects",
-            headers={"Accept": "application/json", **auth.auth_headers(base)},
-            method="GET",
-        )
         try:
-            with urllib.request.urlopen(request, timeout=15) as response:
-                remote = json.loads(response.read() or b"[]")
-        except (OSError, ValueError, urllib.error.HTTPError) as exc:
+            rows = team_projects(base)
+        except (OSError, ValueError) as exc:
             print(f"cadri: could not list remote projects: {exc}", file=sys.stderr)
             return 0
-        if isinstance(remote, list):
-            print("--- remote ---")
-            for row in remote:
-                if isinstance(row, dict):
-                    print(
-                        f"{row.get('project_id')}\t{row.get('name')}\t"
-                        f"{row.get('visibility')}\t{row.get('git_remote') or ''}"
-                    )
+        print("--- remote ---")
+        for row in rows:
+            print(
+                f"{row.get('project_id')}\t{row.get('name')}\t"
+                f"{row.get('visibility')}\t{row.get('git_remote') or ''}"
+            )
         return 0
 
     if args.project_command == "skip":
@@ -636,7 +654,24 @@ def cmd_project(args: argparse.Namespace) -> int:
     remote = project_mod.git_remote(toplevel)
     name = args.name or project_mod.suggested_name(toplevel)
     project_id = args.project_id
-    if args.create:
+    if not project_id and remote:
+        # The engine allows one project per remote, so a teammate's project is the one to join.
+        try:
+            existing = next(
+                (
+                    row
+                    for row in team_projects(base)
+                    if project_mod.normalize_git_remote(row.get("git_remote")) == remote
+                ),
+                None,
+            )
+        except (OSError, ValueError) as exc:
+            raise CliError(f"could not list this team's projects: {exc}") from exc
+        if existing:
+            project_id = str(existing["project_id"])
+            name = str(existing.get("name") or name)
+            print(f"found project {project_id} ({name}) for {remote}")
+    if args.create and not project_id:
         try:
             project_id, name = project_mod.create_and_bind(
                 base, toplevel, name=name, visibility=args.visibility
@@ -647,7 +682,10 @@ def cmd_project(args: argparse.Namespace) -> int:
         print(f"linked {toplevel} -> {project_id}")
     else:
         if not project_id:
-            raise CliError("pass --project-id or --create")
+            raise CliError(
+                "no project on this team uses this repo yet; create one with "
+                '`cadri project link --create --name "…" --visibility team|private`'
+            )
         me = {}
         try:
             import urllib.request
@@ -686,8 +724,10 @@ def cmd_project(args: argparse.Namespace) -> int:
             f"  uploaded {summary['uploaded']} sessions ({summary['bytes'] // 1024} KiB); "
             f"skipped {summary['skipped']}; errors {summary['errors']}"
         )
-    cloned, _joining = clone_books(args.url, project_id=project_id)
+    cloned, joining = clone_books(args.url, project_id=project_id)
     print(cloned)
+    print(memory_time_warning(joining))
+    print(next_memory_step(joining))
     return 0
 
 

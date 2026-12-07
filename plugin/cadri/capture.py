@@ -120,15 +120,9 @@ def rebind(base: str, account: str | None) -> bool:
 
 def upload(payload: dict) -> None:
     base = auth.server_url()
-    # Unbound live sessions stay local until the user links a project.
-    if "cwd" in payload and "project_id" not in payload:
-        print(
-            "cadri: session not uploaded — this repo is not linked to a Cadri project. "
-            "Follow cadri-project-link or run `cadri project link --create` "
-            "(or `cadri project skip` to silence reminders).",
-            file=sys.stderr,
-        )
-        return
+    # A session from an unlinked repo still uploads. The engine shows a session with no
+    # project only to its uploader, and `cadri project link` re-sends the repo's sessions
+    # with the project id, which the engine's upsert attaches.
     account = None
     binding = projects.resolve_from_cwd(payload.get("cwd") or payload.get("git_root"), url=base)
     if binding and isinstance(binding.get("user_id"), str):
