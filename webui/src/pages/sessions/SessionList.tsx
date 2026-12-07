@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
 import { sessionUserLabel } from "../../funNames";
+import { pollDelay } from "../../poll";
 import { reportContentReady } from "../../telemetry";
 import { UserName } from "./UserName";
 import { ProjectName } from "./ProjectName";
@@ -32,6 +33,8 @@ import {
 
 /** Matches the memories page: a full seed can run well past a few minutes. */
 const SEEDING_HINT_MS = 2 * 60 * 60 * 1000;
+/** First-minute refresh while the sessions list is still empty. */
+const SESSIONS_EMPTY_POLL_MS = 3_000;
 
 export default function SessionList() {
   const session = useSession();
@@ -45,6 +48,7 @@ export default function SessionList() {
   const [commits, setCommits] = useState<Array<{ at: string; book: MemoryBook }>>([]);
   const [commitsReady, setCommitsReady] = useState(false);
   const request = useRef(0);
+  const emptyPollSince = useRef<number | null>(null);
   useEffect(() => {
     if (phase === "done") {
       reportContentReady("/sessions");
@@ -130,11 +134,21 @@ export default function SessionList() {
   }, [params, setParams]);
 
   useEffect(() => {
+    if (rows.length > 0 || (phase === "done" && !status.startsWith("Seeding"))) {
+      emptyPollSince.current = null;
+    }
+  }, [rows.length, phase, status]);
+
+  useEffect(() => {
     if (!seeding) {
       return;
     }
-    const id = window.setInterval(() => void load(), 3000);
-    return () => window.clearInterval(id);
+    if (emptyPollSince.current === null) {
+      emptyPollSince.current = Date.now();
+    }
+    const delay = pollDelay(Date.now() - emptyPollSince.current, SESSIONS_EMPTY_POLL_MS);
+    const id = window.setTimeout(() => void load(), delay);
+    return () => window.clearTimeout(id);
   }, [seeding, load]);
 
   const shown = applyFilters(rows, filters, now);

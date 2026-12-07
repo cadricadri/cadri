@@ -32,6 +32,7 @@ import { applyCreateFile, applyCreateFolder, applyMove, applyRenameFolder, planM
 import { applyUpload, prepareUploads } from "./memories/upload";
 import { EmptyBook, type EmptyPhase } from "./memories/EmptyBook";
 import { hasTopicFile } from "../onboarding";
+import { pollDelay } from "../poll";
 import { reportContentReady } from "../telemetry";
 import type { SessionRow } from "./sessions/types";
 
@@ -247,13 +248,19 @@ export default function Memories() {
     };
 
     void loadSessions();
-    const id = window.setInterval(() => {
-      void loadSessions();
-      void watchBook();
-    }, EMPTY_BOOK_POLL_MS);
+    const started = Date.now();
+    let timer = 0;
+    const arm = () => {
+      timer = window.setTimeout(() => {
+        void loadSessions();
+        void watchBook();
+        arm();
+      }, pollDelay(Date.now() - started, EMPTY_BOOK_POLL_MS));
+    };
+    arm();
     return () => {
       cancel = true;
-      window.clearInterval(id);
+      window.clearTimeout(timer);
     };
   }, [awaitingFirstMemory, scope, projectId, session]);
 

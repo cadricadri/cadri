@@ -36,12 +36,15 @@ import {
   joinBody,
 } from "./install";
 import { countMySessions, hasTopicFile, onboardingDecision, sessionsReady } from "./onboarding";
+import { pollDelay } from "./poll";
 import { clearMemoryCaches, primeMemoryBook, setMemoryIdentity } from "./pages/memories/books";
 import { loadProjects } from "./projects";
 
 type WorkosModule = typeof import("./ee/workos");
 
 const INSTALL_SKIP_KEY = "cadri.onboarding.install.skipped";
+/** First-minute refresh while the install screen is waiting for a session. */
+const INSTALL_POLL_MS = 2_000;
 
 type Gate =
   | { kind: "loading" }
@@ -464,6 +467,14 @@ function InstallGate({
 
   useEffect(() => {
     let cancelled = false;
+    let timer = 0;
+    const started = Date.now();
+    const arm = () => {
+      timer = window.setTimeout(() => {
+        arm();
+        void tick();
+      }, pollDelay(Date.now() - started, INSTALL_POLL_MS));
+    };
     const tick = async () => {
       try {
         const response = await fetch("/api/sessions", { headers: headers() });
@@ -475,6 +486,8 @@ function InstallGate({
         }
         const rows = (await response.json()) as { user_id?: string }[];
         if (Array.isArray(rows) && sessionsReady(rows, userId)) {
+          cancelled = true;
+          window.clearTimeout(timer);
           setStatus("Sessions found — opening Cadri…");
           onReady();
         }
@@ -483,10 +496,10 @@ function InstallGate({
       }
     };
     void tick();
-    const id = window.setInterval(() => void tick(), 2000);
+    arm();
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      window.clearTimeout(timer);
     };
   }, [headers, onReady, userId]);
 
