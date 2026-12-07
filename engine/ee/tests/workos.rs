@@ -143,7 +143,7 @@ async fn mock_authenticate(State(mock): State<Mock>, Json(body): Json<Value>) ->
                 .filter(|org_id| !org_id.is_empty())
                 .map(str::to_string);
             match (requested, refresh) {
-                (Some(org_id), "good-refresh" | "no-org-refresh") => {
+                (Some(org_id), "good-refresh" | "no-org-refresh" | "rotated-no-org") => {
                     issue("rotated-refresh", Some(&org_id))
                 }
                 (None, "good-refresh") => issue("rotated-refresh", Some("org_1")),
@@ -1343,6 +1343,56 @@ async fn expired_session_cookie_is_refreshed_once() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(set_cookie(&headers, cadri_ee::SESSION_COOKIE).is_none());
+}
+
+#[tokio::test]
+async fn cookie_without_org_binds_the_sole_team() {
+    let (app, mock) = setup().await;
+    seed_membership(&mock, "org_1");
+    let cookie = no_org_cookie(&mock);
+    let (status, headers, body) =
+        send(&app, get_with("/api/sessions", &[("cookie", &cookie)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!([]));
+    let refreshed = set_cookie(&headers, cadri_ee::SESSION_COOKIE).expect("bound session cookie");
+    assert_eq!(mock.refreshes.load(Ordering::SeqCst), 1);
+
+    let (status, headers, me) = send(
+        &app,
+        get_with("/api/me", &[("cookie", &cookie_pair(refreshed))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["org_id"], "org_1");
+    assert!(set_cookie(&headers, cadri_ee::SESSION_COOKIE).is_none());
+    assert_eq!(mock.refreshes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cookie_without_org_or_team_stays_forbidden_without_refreshing() {
+    let (app, mock) = setup().await;
+    let cookie = no_org_cookie(&mock);
+    for _ in 0..3 {
+        let (status, headers, body) =
+            send(&app, get_with("/api/sessions", &[("cookie", &cookie)])).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "no_organization" }));
+        assert!(set_cookie(&headers, cadri_ee::SESSION_COOKIE).is_none());
+    }
+    assert_eq!(mock.refreshes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn expired_cookie_without_org_binds_the_sole_team() {
+    let (app, mock) = setup().await;
+    seed_membership(&mock, "org_1");
+    let cookie = encrypted_session(&mock.token(None, now() - 3600), "no-org-refresh");
+    let (status, headers, me) = send(&app, get_with("/api/me", &[("cookie", &cookie)])).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["org_id"], "org_1");
+    assert!(set_cookie(&headers, cadri_ee::SESSION_COOKIE).is_some());
+    // One refresh of the expired token, then one refresh into the team.
+    assert_eq!(mock.refreshes.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 //! JSON API errors shared by routes and memory publish.
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
@@ -13,6 +13,8 @@ pub struct ApiError {
     pub message: String,
     /// Paths a memory edit touched that changed since the caller's base.
     pub paths: Option<Vec<String>>,
+    /// Extra response headers, such as a rotated session cookie on an error.
+    pub headers: HeaderMap,
 }
 
 impl ApiError {
@@ -21,7 +23,13 @@ impl ApiError {
             status,
             message: message.into(),
             paths: None,
+            headers: HeaderMap::new(),
         }
+    }
+
+    pub fn with_headers(mut self, headers: HeaderMap) -> Self {
+        self.headers = headers;
+        self
     }
 
     /// 409 `{"error": "conflict", "paths": [...]}`.
@@ -43,7 +51,9 @@ impl IntoResponse for ApiError {
             Some(paths) => json!({ "error": self.message, "paths": paths }),
             None => json!({ "error": self.message }),
         };
-        (self.status, Json(body)).into_response()
+        let mut response = (self.status, Json(body)).into_response();
+        response.headers_mut().extend(self.headers);
+        response
     }
 }
 

@@ -27,6 +27,9 @@ const PROFILE_TTL: Duration = Duration::from_secs(300);
 // Concurrent requests carrying the same expired cookie must not each spend the single-use
 // refresh token.
 const REFRESH_REUSE: Duration = Duration::from_secs(60);
+/// A cookie with no org and no membership stays forbidden. Remember that briefly so a
+/// tab polling /api/sessions does not call WorkOS on every request.
+const NAKED_TTL: Duration = Duration::from_secs(60);
 const SESSION_MAX_AGE_DAYS: i64 = 30;
 
 #[derive(Clone)]
@@ -280,6 +283,8 @@ pub struct WorkOs {
     jwks: tokio::sync::Mutex<Jwks>,
     refreshes: tokio::sync::Mutex<HashMap<String, (Instant, Session)>>,
     profiles: Mutex<HashMap<String, (Instant, Option<String>)>>,
+    /// user id → when we last saw a session with no organization and no membership.
+    naked: Mutex<HashMap<String, Instant>>,
 }
 
 impl WorkOs {
@@ -307,6 +312,7 @@ impl WorkOs {
             jwks: Default::default(),
             refreshes: Default::default(),
             profiles: Default::default(),
+            naked: Default::default(),
         })
     }
 
@@ -1055,29 +1061,97 @@ impl WorkOs {
         }
         let session = read_session(&self.cookie_jar(headers)).ok_or_else(ApiError::unauthorized)?;
         match self.verify(&session.access_token, true).await {
-            Ok(claims) => {
-                let identity = self.identity(claims.clone()).await?;
-                Ok((identity.into(), claims))
-            }
+            Ok(claims) => self.authenticate_claims(session, claims, false).await,
             Err(TokenError::Expired) => {
+                // The refresh token is single-use. Persist the rotated cookie even when the
+                // new access token still has no organization, or the next poll burns another
+                // refresh and the browser keeps the dead one.
                 let fresh = self.refresh_session(&session.refresh_token).await?;
                 let claims = self
                     .verify(&fresh.access_token, true)
                     .await
                     .map_err(token_error)?;
-                let identity = self.identity(claims.clone()).await?;
-                let jar = PrivateCookieJar::new(self.config.cookie_key.clone())
-                    .add(session_cookie(&fresh));
-                Ok((
-                    Authenticated {
-                        identity,
-                        headers: jar.into_response().into_parts().0.headers,
-                    },
-                    claims,
-                ))
+                self.authenticate_claims(fresh, claims, true).await
             }
             Err(err) => Err(token_error(err)),
         }
+    }
+
+    /// WorkOS access tokens often omit `org_id` after login. A person who already has one
+    /// team should land in it; someone with none stays on Name your team.
+    async fn authenticate_claims(
+        &self,
+        session: Session,
+        claims: Claims,
+        cookie_required: bool,
+    ) -> Result<(Authenticated, Claims), ApiError> {
+        let mut session = session;
+        let mut claims = claims;
+        let mut rebound = false;
+        if nonempty(&claims.org_id).is_none() && !self.naked_cached(&claims.sub) {
+            let bound = match self.bind_sole_organization(session.clone()).await {
+                Ok(bound) => bound,
+                Err(err) => {
+                    return Err(self.cookie_on(err, &session, cookie_required));
+                }
+            };
+            if bound.access_token == session.access_token {
+                self.remember_naked(&claims.sub);
+            } else {
+                self.forget_naked(&claims.sub);
+                claims = self
+                    .verify(&bound.access_token, true)
+                    .await
+                    .map_err(token_error)?;
+                session = bound;
+                rebound = true;
+            }
+        }
+        let send_cookie = cookie_required || rebound;
+        let headers = if send_cookie {
+            self.cookie_headers(&session)
+        } else {
+            HeaderMap::new()
+        };
+        match self.identity(claims.clone()).await {
+            Ok(identity) => Ok((Authenticated { identity, headers }, claims)),
+            Err(err) => Err(if send_cookie {
+                err.with_headers(headers)
+            } else {
+                err
+            }),
+        }
+    }
+
+    fn cookie_headers(&self, session: &Session) -> HeaderMap {
+        PrivateCookieJar::new(self.config.cookie_key.clone())
+            .add(session_cookie(session))
+            .into_response()
+            .into_parts()
+            .0
+            .headers
+    }
+
+    fn cookie_on(&self, err: ApiError, session: &Session, cookie_required: bool) -> ApiError {
+        if cookie_required {
+            err.with_headers(self.cookie_headers(session))
+        } else {
+            err
+        }
+    }
+
+    fn naked_cached(&self, user_id: &str) -> bool {
+        let mut naked = lock(&self.naked);
+        naked.retain(|_, at| at.elapsed() < NAKED_TTL);
+        naked.contains_key(user_id)
+    }
+
+    fn remember_naked(&self, user_id: &str) {
+        lock(&self.naked).insert(user_id.to_string(), Instant::now());
+    }
+
+    fn forget_naked(&self, user_id: &str) {
+        lock(&self.naked).remove(user_id);
     }
 }
 
