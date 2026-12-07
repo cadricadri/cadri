@@ -21,7 +21,7 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .. import auth, canvases, capture, plans, projects, state, update
+from .. import auth, canvases, capture, health, plans, projects, state, update
 from ..memory import books as bk
 from ..memory import context, digests, edits, push, recall, repair, sync
 from . import events as ev
@@ -145,6 +145,11 @@ def session_start(inp: HookInput, adapter: Adapter) -> Result:
     notices: list[str] = []
     status = check_auth(base, deadline, result, notices)
     signed_in = status == auth.OK
+    upload_warning = health.warning()
+    if upload_warning:
+        notices.append(f"{upload_warning} Tell the user this in one sentence before anything else.")
+        if not result.output.notice:
+            result.output.notice = upload_warning
     unbound = projects.unbound_guidance(inp.cwd)
     if unbound:
         notices.append(unbound)

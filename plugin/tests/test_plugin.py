@@ -196,6 +196,82 @@ class CaptureTests(PluginTestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn("401", result.stderr)
 
+    def state(self, name: str) -> dict:
+        return json.loads((self.home / ".cadri" / "state" / name).read_text(encoding="utf-8"))
+
+    def queued(self) -> list[Path]:
+        return sorted((self.home / ".cadri" / "state" / "upload-queue").glob("*.json"))
+
+    def test_rejected_upload_is_reported_remembered_and_queued(self):
+        self.server.respond("/api/sessions", (401, {"error": "unauthorized"}))
+        result = self.capture(CADRI_SYNTHETIC="1")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("cadri login", result.stderr)
+        [report] = self.server.requests_to("/api/telemetry/plugin/failure")
+        self.assertEqual(report["body"], {"command": "upload", "status": 401, "error": "unauthorized"})
+        self.assertEqual(header(report, "X-Cadri-Synthetic"), "1")
+        self.assertNotIn("Authorization", report["headers"])
+        last = self.state("last_upload.json")
+        self.assertFalse(last["ok"])
+        self.assertEqual(last["error"], "unauthorized")
+        self.assertEqual(len(self.queued()), 1)
+
+        status = subprocess.run(
+            [sys.executable, str(CLI), "status"], env=self.env(), capture_output=True, text=True, timeout=30
+        )
+        self.assertEqual(status.returncode, 1)
+        self.assertIn("Session uploads are failing (unauthorized, HTTP 401)", status.stdout)
+        self.assertIn("1 session waiting", status.stdout)
+
+    def test_next_good_upload_sends_the_queue(self):
+        self.server.respond("/api/sessions", (402, {"error": "payment_required"}), (200, {}))
+        self.capture()
+        self.assertIn("Billing", self.state("last_upload.json")["hint"])
+        self.assertEqual(len(self.queued()), 1)
+        self.transcript.write_text('{"type":"user"}\n{"type":"assistant"}\n', encoding="utf-8")
+        self.capture()
+        self.assertEqual(len(self.uploads()), 3)
+        self.assertEqual(self.queued(), [])
+        last = self.state("last_upload.json")
+        self.assertTrue(last["ok"])
+        self.assertEqual(last["recovered_from"], "payment_required")
+
+    def test_bad_payload_is_not_queued(self):
+        self.server.respond("/api/sessions", (400, {"error": "bad request"}))
+        self.capture()
+        self.assertEqual(self.state("last_upload.json")["error"], "client_error")
+        self.assertEqual(self.queued(), [])
+
+    def test_unreachable_server_is_remembered_and_queued(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        self.capture(CADRI_URL=f"http://127.0.0.1:{port}")
+        self.assertEqual(self.state("last_upload.json")["error"], "network")
+        self.assertEqual(len(self.queued()), 1)
+
+    def test_refresh_failure_is_reported(self):
+        self.write_credentials({"access_token": "old", "refresh_token": "r1", "expires_at": time.time() - 10})
+        self.server.respond("/auth/refresh", (401, {"error": "unauthorized"}))
+        self.capture()
+        reports = [r["body"] for r in self.server.requests_to("/api/telemetry/plugin/failure")]
+        self.assertIn({"command": "refresh", "status": 401, "error": "refresh_failed"}, reports)
+
+    def test_a_team_made_after_sign_in_is_picked_up_by_refreshing(self):
+        self.write_credentials({"access_token": "teamless", "refresh_token": "r1", "expires_at": time.time() + 3600})
+        self.server.respond("/api/sessions", (403, {"error": "no_organization"}), (200, {}))
+        self.server.respond(
+            "/auth/refresh",
+            (200, {"access_token": "with-team", "refresh_token": "r2", "expires_at": int(time.time()) + 3600}),
+        )
+        result = self.capture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        first, second = self.uploads()
+        self.assertEqual(first["headers"]["Authorization"], "Bearer teamless")
+        self.assertEqual(second["headers"]["Authorization"], "Bearer with-team")
+        self.assertTrue(self.state("last_upload.json")["ok"])
+        self.assertEqual(self.queued(), [])
+
     def test_no_organization_hints_at_the_team_form(self):
         self.write_credentials({"access_token": "a", "refresh_token": "r", "expires_at": time.time() + 3600})
         self.server.respond("/api/sessions", (403, {"error": "no_organization"}))

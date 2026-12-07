@@ -148,6 +148,7 @@ async fn mock_authenticate(State(mock): State<Mock>, Json(body): Json<Value>) ->
                 }
                 (None, "good-refresh") => issue("rotated-refresh", Some("org_1")),
                 (None, "no-org-refresh") => issue("rotated-no-org", None),
+                (_, "outage-refresh") => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 _ => error("invalid_grant"),
             }
         }
@@ -1201,6 +1202,137 @@ async fn refresh_endpoint_rotates_tokens() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body, json!({ "error": "unauthorized" }));
+}
+
+// --- plugin sign-in states -------------------------------------------------------
+//
+// The plugin only ever holds a bearer token from device login or refresh, never a
+// cookie, so the cookie tests below do not cover it. Each test is one state a new
+// customer's machine can be in, ending with whether a session upload works.
+
+async fn device_login(app: &Router, device_code: &str) -> Value {
+    let (status, _, body) = send(
+        app,
+        request(
+            Method::POST,
+            "/auth/device/token",
+            &[],
+            Some(json!({ "device_code": device_code })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+async fn plugin_refresh(app: &Router, refresh_token: &str) -> (StatusCode, Value) {
+    let (status, _, body) = send(
+        app,
+        request(
+            Method::POST,
+            "/auth/refresh",
+            &[],
+            Some(json!({ "refresh_token": refresh_token })),
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+async fn plugin_upload(app: &Router, tokens: &Value) -> (StatusCode, Value) {
+    let auth = bearer(tokens["access_token"].as_str().unwrap());
+    let (status, _, body) = send(
+        app,
+        request(
+            Method::POST,
+            "/api/sessions",
+            &[("authorization", &auth)],
+            Some(json!({ "session_id": "plugin-s1", "content": "hello" })),
+        ),
+    )
+    .await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn plugin_team_created_after_device_login_uploads_once_refreshed() {
+    let (app, mock) = setup().await;
+    let tokens = device_login(&app, "approved-no-org").await;
+    let (status, body) = plugin_upload(&app, &tokens).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, json!({ "error": "no_organization" }));
+
+    seed_membership(&mock, "org_1");
+    let (status, refreshed) = plugin_refresh(&app, tokens["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+    let (status, body) = plugin_upload(&app, &refreshed).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn plugin_with_two_teams_is_refused_at_device_login() {
+    let (app, mock) = setup().await;
+    seed_membership(&mock, "org_1");
+    seed_membership(&mock, "org_2");
+    let (status, _, body) = send(
+        &app,
+        request(
+            Method::POST,
+            "/auth/device/token",
+            &[],
+            Some(json!({ "device_code": "approved-no-org" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body, json!({ "error": "multiple_organizations" }));
+}
+
+#[tokio::test]
+async fn plugin_with_an_expired_access_token_is_unauthorized_until_it_refreshes() {
+    let (app, mock) = setup().await;
+    let expired = json!({ "access_token": mock.token(Some("org_1"), now() - 3600) });
+    let (status, body) = plugin_upload(&app, &expired).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, json!({ "error": "unauthorized" }));
+    let (status, refreshed) = plugin_refresh(&app, "good-refresh").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = plugin_upload(&app, &refreshed).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn plugin_refresh_during_a_workos_outage_is_not_a_sign_out() {
+    let (app, _) = setup().await;
+    let (status, body) = plugin_refresh(&app, "outage-refresh").await;
+    // 401 tells the plugin to ask for `cadri login`; an outage must not.
+    assert_ne!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(status.is_server_error(), "{status} {body}");
+}
+
+#[tokio::test]
+async fn plugin_with_a_revoked_refresh_token_is_told_to_sign_in() {
+    let (app, _) = setup().await;
+    let (status, body) = plugin_refresh(&app, "revoked").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, json!({ "error": "unauthorized" }));
+}
+
+#[tokio::test]
+async fn plugin_auth_failures_are_counted_for_alerts() {
+    let (app, mock) = setup().await;
+    let tokens = device_login(&app, "approved-no-org").await;
+    plugin_upload(&app, &tokens).await;
+    let expired = json!({ "access_token": mock.token(Some("org_1"), now() - 3600) });
+    plugin_upload(&app, &expired).await;
+    let (_, body) = send_raw(&app, get_with("/metrics", &[])).await;
+    let body = String::from_utf8(body).unwrap();
+    assert!(body.contains(
+        "cadri_auth_failures_total{error=\"no_organization\",route=\"/api/sessions\",synthetic=\"false\"}"
+    ));
+    assert!(body.contains(
+        "cadri_auth_failures_total{error=\"unauthorized\",route=\"/api/sessions\",synthetic=\"false\"}"
+    ));
 }
 
 #[tokio::test]

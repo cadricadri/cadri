@@ -1439,6 +1439,11 @@ async fn parse_response<T: serde::de::DeserializeOwned>(
     what: &str,
 ) -> Result<T, WorkOsError> {
     let status = response.status();
+    // An outage or rate limit is not an answer about the credentials. Mapping it to
+    // Api would turn a WorkOS blip into a 401 and sign the user out.
+    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(unavailable(what, format!("HTTP {}", status.as_u16())));
+    }
     if !status.is_success() {
         let body: ErrorBody = response.json().await.unwrap_or_default();
         let code = body

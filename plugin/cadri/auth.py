@@ -401,10 +401,13 @@ def refresh_entry(base: str, entry: dict, timeout: float, account: str | None = 
     if not isinstance(refresh, str) or not refresh:
         print("cadri: no refresh token; run cadri login", file=sys.stderr)
         return None
+    from . import health
+
     try:
         status, body = post_json(f"{base}/auth/refresh", {"refresh_token": refresh}, timeout)
     except (OSError, ValueError) as exc:
         print(f"cadri: {plugin_version.note(f'could not refresh credentials: {exc}')}", file=sys.stderr)
+        health.report(base, "refresh", None, "network")
         return None
     refreshed = token_entry(body, entry) if status == 200 else None
     if refreshed is None:
@@ -412,6 +415,7 @@ def refresh_entry(base: str, entry: dict, timeout: float, account: str | None = 
             f"cadri: {plugin_version.note(f'credential refresh failed ({status}); run cadri login')}",
             file=sys.stderr,
         )
+        health.report(base, "refresh", status, "server_error" if status >= 500 else "refresh_failed")
         return None
     try:
         write_token_slot(base, refreshed, account=account)
@@ -533,6 +537,10 @@ def seconds(value: object, default: float) -> float:
 
 
 SLOW_DOWN_SECONDS = 5
+MULTIPLE_TEAMS = (
+    "this account belongs to more than one Cadri team, and the CLI can only use one; "
+    "ask an admin of the extra team to remove you on its Team page, then run cadri login again"
+)
 
 
 def poll_device(base: str, device: dict, timeout: float = 15, sleep=time.sleep) -> dict:
@@ -553,10 +561,18 @@ def poll_device(base: str, device: dict, timeout: float = 15, sleep=time.sleep) 
         if status == 429:
             interval += SLOW_DOWN_SECONDS
             continue
+        from . import health
+
         if error == "expired_token":
+            health.report(base, "device_login", status, "device_expired")
             raise AuthFailure("the code expired; run cadri login again")
         if error == "access_denied":
+            health.report(base, "device_login", status, "client_error")
             raise AuthFailure("sign-in was denied")
+        if error == "multiple_organizations":
+            health.report(base, "device_login", status, "client_error")
+            raise AuthFailure(MULTIPLE_TEAMS)
+        health.report(base, "device_login", status, health.classify(status, body))
         raise AuthFailure(f"unexpected response ({status}): {error or 'no error message'}")
     raise AuthFailure("the code expired; run cadri login again")
 

@@ -16,7 +16,7 @@ plugin/
   skills/                # cadri-install, cadri-memory, cadri-memory-seed, cadri-memory-join, cadri-memory-repair
   install.sh             # served as https://cadri.io/install.sh
   scripts/build-plugins  # build every harness bundle into dist/plugins
-  scripts/release        # publish plugin/ as a GitHub release
+  scripts/release        # emergency manual release (releases are automatic)
 ```
 
 ## How it works
@@ -65,11 +65,11 @@ Localhost: https://cadri.io/docs/localhost/, or `curl -fsSL https://cadri.io/ins
 
 ## Release
 
-`install.sh` installs the newest `plugin-v*` GitHub release. Installed copies check that release once a day and only move forward, so cut one when the plugin is ready to leave running for a day, not on every commit. A broken intermediate commit would be what some machines run until their next check. Engine and web UI commits are not plugin releases.
+`install.sh` installs the newest `plugin-v*` GitHub release. Installed copies check that release once a day and only move forward.
 
-```sh
-plugin/scripts/release 0.2.1
-```
+Releases are automatic. When a deploy's commit changed `plugin/`, the cadri-cloud deploy workflow builds it as the next patch version, runs the customer journey on staging with the published plugin and then the candidate, deploys production, publishes the candidate as latest, and runs the journey against production with what clients now download. If that last journey fails, it publishes the previous contents as the next version (clients do not move backward). Engine and web UI commits do not publish a plugin.
+
+`plugin/scripts/release --manual <version>` skips all of that; use it only when the pipeline is down.
 
 If `install.sh` changed, copy it to `landingpage/install.sh` and deploy the landing page. If `scripts/install-local.sh` changed, copy it to `landingpage/install-local.sh` and deploy the landing page.
 

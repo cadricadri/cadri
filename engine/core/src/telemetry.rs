@@ -89,6 +89,7 @@ const MAX_PLUGIN_VERSIONS: usize = 32;
 const PLUGIN_COMMANDS: &[&str] = &[
     "init",
     "login",
+    "status",
     "uninstall",
     "discover",
     "show",
@@ -134,7 +135,47 @@ struct Metrics {
     orgs_by_contributors: IntGaugeVec,
     postgres_duration: HistogramVec,
     postgres_queries: IntCounterVec,
+    auth_failures: IntCounterVec,
+    plugin_failures: IntCounterVec,
+    synthetic_upload: IntGauge,
 }
+
+/// Plugin steps that report their own failures to `/api/telemetry/plugin/failure`.
+const PLUGIN_FAILURE_COMMANDS: &[&str] = &[
+    "upload",
+    "upload_sessions",
+    "refresh",
+    "device_login",
+    "memory_push",
+    "memory_sync",
+    "memory_clone",
+];
+
+/// What the plugin saw, as it reports it. Anything else is `other`.
+const PLUGIN_FAILURE_ERRORS: &[&str] = &[
+    "unauthorized",
+    "payment_required",
+    "no_organization",
+    "forbidden",
+    "client_error",
+    "server_error",
+    "network",
+    "refresh_failed",
+    "device_expired",
+    "other",
+];
+
+/// Errors kept as `cadri_auth_failures_total` labels. Anything else is `other`.
+const AUTH_ERRORS: &[&str] = &[
+    "unauthorized",
+    "no_organization",
+    "multiple_organizations",
+    "payment_required",
+    "workos_unavailable",
+    "workos_rejected",
+    "device_failed",
+    "other",
+];
 
 static DB: Mutex<Option<Database>> = Mutex::new(None);
 type ScrapeFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -269,6 +310,28 @@ fn metrics() -> &'static Metrics {
             &["op", "result"],
         )
         .expect("postgres queries");
+        let auth_failures = IntCounterVec::new(
+            Opts::new(
+                "cadri_auth_failures_total",
+                "Rejected credentials, missing teams, and WorkOS failures. synthetic is true for smoke and journey runs.",
+            ),
+            &["route", "error", "synthetic"],
+        )
+        .expect("auth failures");
+        let plugin_failures = IntCounterVec::new(
+            Opts::new(
+                "cadri_plugin_failures_total",
+                "Failures the plugin reported itself, including ones that never reached the engine.",
+            ),
+            &["command", "status_class", "error", "version", "synthetic"],
+        )
+        .expect("plugin failures");
+        let synthetic_upload = IntGauge::new(
+            "cadri_synthetic_upload_last_success_timestamp_seconds",
+            "Unix time of the last session a smoke or journey run uploaded. Starts at process start.",
+        )
+        .expect("synthetic upload");
+        synthetic_upload.set(unix_now());
         for metric in [
             Box::new(http_duration.clone()) as Box<dyn prometheus::core::Collector>,
             Box::new(http_requests.clone()),
@@ -291,6 +354,9 @@ fn metrics() -> &'static Metrics {
             Box::new(orgs_by_contributors.clone()),
             Box::new(postgres_duration.clone()),
             Box::new(postgres_queries.clone()),
+            Box::new(auth_failures.clone()),
+            Box::new(plugin_failures.clone()),
+            Box::new(synthetic_upload.clone()),
         ] {
             registry.register(metric).expect("register metric");
         }
@@ -317,6 +383,9 @@ fn metrics() -> &'static Metrics {
             orgs_by_contributors,
             postgres_duration,
             postgres_queries,
+            auth_failures,
+            plugin_failures,
+            synthetic_upload,
         }
     })
 }
@@ -341,6 +410,7 @@ pub fn routes() -> Router {
         .route("/api/telemetry/client", post(client_timing))
         .route("/api/telemetry/content", post(content_timing))
         .route("/api/telemetry/plugin", post(plugin_timing))
+        .route("/api/telemetry/plugin/failure", post(plugin_failure))
 }
 
 /// Latest engine database. Contributor gauges are counted from it at scrape time.
@@ -369,6 +439,8 @@ pub async fn track(request: Request, next: Next) -> Response {
     let method = method_label(request.method());
     let route = route_template(request.uri().path());
     let plugin = plugin_report(request.headers(), route);
+    let bearer = has_bearer(request.headers());
+    let synthetic = is_synthetic(request.headers());
     if let Some(label) = plugin.metric.as_deref() {
         metrics().plugin_requests.with_label_values(&[label]).inc();
     }
@@ -394,6 +466,15 @@ pub async fn track(request: Request, next: Next) -> Response {
         .extensions()
         .get::<crate::error::ErrorMessage>()
         .map(|message| message.0.as_str());
+    if synthetic && method == "POST" && route == "/api/sessions" && response.status().is_success() {
+        metrics.synthetic_upload.set(unix_now());
+    }
+    if let Some(kind) = auth_failure(route, response.status(), error, bearer) {
+        metrics
+            .auth_failures
+            .with_label_values(&[route, kind, if synthetic { "true" } else { "false" }])
+            .inc();
+    }
     if let Some(line) = failure_line(method, route, response.status(), logged.as_deref(), error) {
         eprintln!("{line}");
     }
@@ -736,6 +817,68 @@ async fn plugin_timing(request: Request) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+#[derive(Deserialize)]
+struct PluginFailure {
+    command: String,
+    /// HTTP status the plugin got, or none for a network error.
+    status: Option<u16>,
+    error: String,
+}
+
+/// Public like the timing post: the failure being reported may be that the
+/// plugin cannot authenticate. Labels are allowlisted, so a caller can only
+/// bump existing series, not mint new ones.
+async fn plugin_failure(request: Request) -> StatusCode {
+    let synthetic = is_synthetic(request.headers());
+    let bytes = match axum::body::to_bytes(request.into_body(), MAX_PAGE_BODY).await {
+        Ok(bytes) => bytes,
+        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE,
+    };
+    let Ok(body) = serde_json::from_slice::<PluginFailure>(&bytes) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let Some(command) = PLUGIN_FAILURE_COMMANDS
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == body.command)
+    else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let status_class = match body.status.and_then(|code| StatusCode::from_u16(code).ok()) {
+        Some(code) => self::status_class(code),
+        None => "network",
+    };
+    let version = plugin_for_log().unwrap_or_else(|| "unknown".to_string());
+    metrics()
+        .plugin_failures
+        .with_label_values(&[
+            command,
+            status_class,
+            plugin_failure_error(&body.error),
+            &version,
+            if synthetic { "true" } else { "false" },
+        ])
+        .inc();
+    log_with(
+        Some(&version),
+        format!(
+            "plugin reported failure command={command} status={} error={}",
+            body.status
+                .map_or("none".to_string(), |code| code.to_string()),
+            plugin_failure_error(&body.error)
+        ),
+    );
+    StatusCode::NO_CONTENT
+}
+
+fn plugin_failure_error(error: &str) -> &'static str {
+    PLUGIN_FAILURE_ERRORS
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == error)
+        .unwrap_or("other")
+}
+
 fn observe_page_histogram(histogram: &HistogramVec, page: &str, duration_ms: f64) -> bool {
     let Some(seconds) = duration_seconds(duration_ms) else {
         return false;
@@ -838,6 +981,59 @@ fn remember_release_in(seen: &mut Vec<String>, tag: &str) -> String {
     }
     seen.push(tag.to_string());
     tag.to_string()
+}
+
+fn has_bearer(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.len() > 7 && value[..7].eq_ignore_ascii_case("bearer "))
+}
+
+/// Smoke and journey runs send `X-Cadri-Synthetic: 1` so alerts can skip them.
+/// Anyone can set it; it only moves a failure to the label alerts ignore.
+fn is_synthetic(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-cadri-synthetic")
+        .is_some_and(|value| value.as_bytes() == b"1")
+}
+
+/// The `error` label when this response is an auth failure worth paging on.
+/// A 401 counts only with a bearer token: a signed-out browser asking for
+/// `/api/me` is not a failure, a plugin whose token stopped working is.
+fn auth_failure(
+    route: &str,
+    status: StatusCode,
+    error: Option<&str>,
+    bearer: bool,
+) -> Option<&'static str> {
+    if route == "/healthz" || route == "/metrics" || route.starts_with("/api/telemetry/") {
+        return None;
+    }
+    let error = error.unwrap_or("");
+    match status.as_u16() {
+        401 if bearer => Some(auth_error_label(error)),
+        402 => Some("payment_required"),
+        403 if error == "no_organization" => Some("no_organization"),
+        409 if error == "multiple_organizations" => Some("multiple_organizations"),
+        400 if route == "/auth/device/token" => Some("device_failed"),
+        500..=599 if error.starts_with("workos_") => Some(auth_error_label(error)),
+        _ => None,
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+fn auth_error_label(error: &str) -> &'static str {
+    AUTH_ERRORS
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == error)
+        .unwrap_or("other")
 }
 
 /// One line for a failed plugin call, or any 5xx. Probes are skipped.
@@ -944,6 +1140,7 @@ fn route_template(path: &str) -> &'static str {
         "/api/telemetry/client" => "/api/telemetry/client",
         "/api/telemetry/content" => "/api/telemetry/content",
         "/api/telemetry/plugin" => "/api/telemetry/plugin",
+        "/api/telemetry/plugin/failure" => "/api/telemetry/plugin/failure",
         "/api/billing" => "/api/billing",
         "/api/billing/portal" => "/api/billing/portal",
         "/api/stripe/webhook" => "/api/stripe/webhook",
@@ -1159,5 +1356,95 @@ mod tests {
         );
         assert_eq!(billing_status("past_due"), "past_due");
         assert_eq!(billing_status("nope"), "other");
+    }
+
+    #[test]
+    fn auth_failures_skip_signed_out_browsers() {
+        let unauthorized = StatusCode::UNAUTHORIZED;
+        assert_eq!(
+            auth_failure("/api/sessions", unauthorized, Some("unauthorized"), true),
+            Some("unauthorized")
+        );
+        assert_eq!(
+            auth_failure("/api/me", unauthorized, Some("unauthorized"), false),
+            None
+        );
+        assert_eq!(
+            auth_failure(
+                "/api/sessions",
+                StatusCode::FORBIDDEN,
+                Some("no_organization"),
+                false
+            ),
+            Some("no_organization")
+        );
+        assert_eq!(
+            auth_failure(
+                "/api/sessions",
+                StatusCode::PAYMENT_REQUIRED,
+                Some("payment_required"),
+                true
+            ),
+            Some("payment_required")
+        );
+        assert_eq!(
+            auth_failure(
+                "/api/memories",
+                StatusCode::FORBIDDEN,
+                Some("project_forbidden"),
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            auth_failure(
+                "/auth/device/token",
+                StatusCode::BAD_REQUEST,
+                Some("expired_token"),
+                false
+            ),
+            Some("device_failed")
+        );
+        assert_eq!(
+            auth_failure(
+                "/auth/device/token",
+                StatusCode::PRECONDITION_REQUIRED,
+                Some("authorization_pending"),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            auth_failure(
+                "/auth/refresh",
+                StatusCode::BAD_GATEWAY,
+                Some("workos_unavailable"),
+                false
+            ),
+            Some("workos_unavailable")
+        );
+        assert_eq!(
+            auth_failure(
+                "/api/sessions",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("db down"),
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            auth_failure("/api/sessions", unauthorized, Some("weird"), true),
+            Some("other")
+        );
+        let mut headers = HeaderMap::new();
+        assert!(!has_bearer(&headers));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer abc"),
+        );
+        assert!(has_bearer(&headers));
+        assert!(!is_synthetic(&headers));
+        headers.insert("x-cadri-synthetic", HeaderValue::from_static("1"));
+        assert!(is_synthetic(&headers));
     }
 }

@@ -7,6 +7,7 @@ checkout has no stamp and reports `source`.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -35,6 +36,9 @@ def reported() -> str:
 
 
 def headers() -> dict[str, str]:
+    # Journey and smoke runs set CADRI_SYNTHETIC=1 so their failures skip the real-user alerts.
+    if os.environ.get("CADRI_SYNTHETIC") == "1":
+        return {HEADER: reported(), "X-Cadri-Synthetic": "1"}
     return {HEADER: reported()}
 
 

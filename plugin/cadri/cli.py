@@ -32,7 +32,7 @@ from .memory import context, digests, editapi, push, repair, sync
 from . import mcp as mcp_server
 from .state import Session
 from .memory.layout import has_lessons
-from . import telemetry, update
+from . import health, telemetry, update
 from . import version as plugin_version
 from .upload import post_session
 
@@ -104,7 +104,33 @@ def cmd_login(args: argparse.Namespace) -> int:
     elif identity and identity.get("user_id"):
         who = f" as {identity['user_id']}"
     print(f"Signed in{who}. Credentials saved to {auth.credentials_path()}")
+    if health.queue_size():
+        sent, left = health.drain(base, lambda url, queued, account: post_session(url, queued, account=account))
+        if sent:
+            health.record_success(base)
+            print(f"Uploaded {sent} session{'s' if sent != 1 else ''} that were waiting.")
+        if left:
+            print(f"{left} session{'s' if left != 1 else ''} still waiting; see `cadri status`.")
     return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    base = auth.server_url(args.url)
+    print(f"Server: {base}")
+    sign_in = auth.check(base, timeout=5)
+    print(f"Sign-in: {SIGN_IN_TEXT.get(sign_in, sign_in)}")
+    line = health.describe()
+    print(line or "No session upload has run on this machine yet.")
+    record = health.last_upload()
+    return 1 if record.get("ok") is False or sign_in in (auth.MISSING, auth.EXPIRED) else 0
+
+
+SIGN_IN_TEXT = {
+    auth.OK: "signed in",
+    auth.MISSING: "not signed in; run `cadri login`",
+    auth.EXPIRED: "expired; run `cadri login`",
+    auth.OFFLINE: "could not reach the server to check",
+}
 
 
 def cmd_account(args: argparse.Namespace) -> int:
@@ -195,15 +221,20 @@ def upload_sessions(base: str, sessions: list[SessionRef], max_bytes: int) -> di
         try:
             status, body = post_session(base, payload)
         except (OSError, ValueError) as exc:
+            health.failed(base, "upload_sessions", None, "network")
             raise CliError(f"could not reach {base}: {exc}") from exc
         if status in (200, 201):
             uploaded += 1
             bytes_used += size
             by_harness[ref.harness] = by_harness.get(ref.harness, 0) + 1
-        elif status == 403 and body.get("error") == "no_organization":
+            health.record_success(base)
+            continue
+        error = health.classify(status, body)
+        health.failed(base, "upload_sessions", status, error)
+        if error == "no_organization":
             raise CliError("create your team in the Cadri browser app, then re-run cadri init")
-        elif status in (401, 403):
-            raise CliError("auth failed; run cadri login or set CADRI_API_TOKEN")
+        if error in ("unauthorized", "payment_required", "forbidden"):
+            raise CliError(f"upload refused ({status}); {health.hint(error)}")
         else:
             print(f"cadri: upload {ref.harness}/{ref.thread_id} failed ({status})", file=sys.stderr)
             errors += 1
@@ -838,6 +869,10 @@ def build_parser() -> argparse.ArgumentParser:
     login.add_argument("--logout", action="store_true")
     login.add_argument("--no-browser", action="store_true")
     login.set_defaults(func=cmd_login)
+
+    status = sub.add_parser("status", help="Show sign-in and whether session uploads are working")
+    status.add_argument("--url", default=None)
+    status.set_defaults(func=cmd_status)
 
     account = sub.add_parser("account", help="List or switch Cadri accounts on this machine")
     account_sub = account.add_subparsers(dest="account_command", required=True)

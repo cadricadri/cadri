@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
-# Publish plugin/ from origin/main as GitHub release plugin-v<version>.
+# Emergency only: publish plugin/ from origin/main as GitHub release plugin-v<version>.
 #
-# Installed clients check this release once a day and only move forward, so cut
-# a release when the plugin is ready to leave running for a day. Not on every
-# commit: a broken intermediate commit would be the version some machines run
-# until their next check. Engine and web UI commits are not plugin releases.
+# Releases are automatic. The cadri-cloud deploy workflow publishes the next patch
+# when plugin/ changed, after the published plugin and the candidate both passed the
+# staging journey and production is healthy, then reverts if the production journey
+# fails (smoke/plugin_release.py). This script skips all of those checks.
 #
-#   plugin/scripts/release <major.minor.patch>
+# Installed clients check releases/latest once a day and only move forward.
+#
+#   plugin/scripts/release --manual <major.minor.patch>
 set -euo pipefail
 
-version="${1:-}"
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "usage: plugin/scripts/release <major.minor.patch>" >&2; exit 2; }
+usage="usage: plugin/scripts/release --manual <major.minor.patch> (releases are automatic; see the header)"
+[[ "${1:-}" == "--manual" ]] || { echo "$usage" >&2; exit 2; }
+version="${2:-}"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$usage" >&2; exit 2; }
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 

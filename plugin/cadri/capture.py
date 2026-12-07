@@ -6,15 +6,16 @@ network never stalls the agent.
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from pathlib import Path
 
-from . import auth, canvases, projects
+from . import auth, canvases, health, projects
 from . import version as plugin_version
 from .discover import cursor, opencode
 from .files import read_utf8
-from .upload import post_session
+from .upload import post_session, without_secrets
 
 HARNESSES = ("claude_code", "cursor", "codex", "opencode")
 ALIASES = {"claude": "claude_code"}
@@ -107,6 +108,16 @@ def build_payload(harness: str, event: dict) -> dict | None:
     return payload
 
 
+def rebind(base: str, account: str | None) -> bool:
+    """Refresh a token issued before the user had a team; the server binds the team on refresh."""
+    if os.environ.get("CADRI_API_TOKEN"):
+        return False
+    entry = auth.token_slot(base, account=account)
+    if not isinstance(entry, dict):
+        return False
+    return auth.refresh_entry(base, entry, UPLOAD_TIMEOUT_SECONDS, account=account) is not None
+
+
 def upload(payload: dict) -> None:
     base = auth.server_url()
     # Unbound live sessions stay local until the user links a project.
@@ -126,18 +137,29 @@ def upload(payload: dict) -> None:
         status, body = post_session(base, payload, UPLOAD_TIMEOUT_SECONDS, account=account)
     except (OSError, ValueError) as exc:
         print(f"cadri: {plugin_version.note(f'could not reach {base}: {exc}')}", file=sys.stderr)
+        health.failed(base, "upload", None, "network")
+        health.enqueue(base, without_secrets(payload), account)
         return
+    error = health.classify(status, body)
+    if error == "no_organization" and rebind(base, account):
+        try:
+            status, body = post_session(base, payload, UPLOAD_TIMEOUT_SECONDS, account=account)
+        except (OSError, ValueError):
+            status, body = None, {}
+        error = health.classify(status, body)
     if status in (200, 201):
+        health.record_success(base)
+        health.drain(base, lambda url, queued, who: post_session(url, queued, UPLOAD_TIMEOUT_SECONDS, account=who))
         return
-    detail = ""
-    if status == 403 and body.get("error") == "no_organization":
-        detail = "; open Cadri in the browser, create your team, then run cadri login"
-    elif status in (401, 403):
-        detail = "; run cadri login or set CADRI_API_TOKEN"
+    fix = health.hint(error)
+    detail = f"; {fix}" if fix else ""
     print(
         f"cadri: {plugin_version.note(f'{base}/api/sessions returned {status}{detail}')}",
         file=sys.stderr,
     )
+    health.failed(base, "upload", status, error)
+    if error in health.RETRYABLE:
+        health.enqueue(base, without_secrets(payload), account)
 
 
 def capture(harness: str, event: dict) -> None:

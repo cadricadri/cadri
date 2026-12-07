@@ -246,9 +246,46 @@ async fn metrics_record_http_and_page_load_without_raw_ids() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            "/api/telemetry/plugin/failure",
+            &json!({ "command": "upload", "status": 401, "error": "unauthorized" }),
+            &[("x-cadri-plugin-version", "0.3.0")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            "/api/telemetry/plugin/failure",
+            &json!({ "command": "refresh", "status": null, "error": "user@example.com" }),
+            &[("x-cadri-synthetic", "1")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            "/api/telemetry/plugin/failure",
+            &json!({ "command": "rm -rf", "status": 500, "error": "server_error" }),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let (status, body) = send_text(&app, get_request("/metrics", &[])).await;
     assert_eq!(status, StatusCode::OK);
+    assert!(body.contains(
+        "cadri_plugin_failures_total{command=\"upload\",error=\"unauthorized\",status_class=\"4xx\",synthetic=\"false\",version=\"0.3.0\"} 1"
+    ));
+    assert!(body.contains(
+        "cadri_plugin_failures_total{command=\"refresh\",error=\"other\",status_class=\"network\",synthetic=\"true\",version=\"unknown\"} 1"
+    ));
+    assert!(body.contains("cadri_synthetic_upload_last_success_timestamp_seconds 1"));
     assert!(body.contains("cadri_http_in_flight "));
     assert!(body.contains("cadri_client_request_duration_seconds_bucket"));
     assert!(body.contains("route=\"/api/sessions/{session_id}\""));

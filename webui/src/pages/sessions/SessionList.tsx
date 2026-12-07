@@ -10,6 +10,7 @@ import { useSession } from "../../session";
 import { loadMemoryLog } from "../memories/books";
 import { ActivityChart } from "./ActivityChart";
 import { loadProjects, type Project } from "../../projects";
+import { lastUploadAt, STALE_UPLOAD_MS } from "../../onboarding";
 import {
   applyFilters,
   distinct,
@@ -184,6 +185,9 @@ export default function SessionList() {
     return <Navigate to={sessionLink(legacySession)} replace />;
   }
 
+  const myLastUpload = meId ? lastUploadAt(rows, meId) : null;
+  const uploadsStale = phase === "done" && myLastUpload !== null && now - myLastUpload > STALE_UPLOAD_MS;
+
   const filtered = shown.length !== rows.length;
   const count = `${shown.length} session${shown.length === 1 ? "" : "s"}${filtered ? ` of ${rows.length}` : ""}.`;
 
@@ -235,6 +239,13 @@ export default function SessionList() {
           <p className="status" role="status">
             {status || (phase === "loading" && rows.length === 0 ? "Loading…" : count)}
           </p>
+          {uploadsStale && myLastUpload !== null ? (
+            <p className="hint" role="status">
+              Your last session upload was {formatTime(new Date(myLastUpload).toISOString())}. If you have used your
+              agents since, run <code>cadri status</code> in a terminal to see why uploads stopped. Sessions in repos
+              not linked to a project stay on your machine until you run <code>cadri project link</code>.
+            </p>
+          ) : null}
           {memoryPending ? (
             <p className="hint">
               Memories are still being written from these sessions. That usually takes several minutes. The Memories
