@@ -81,7 +81,7 @@ cadri init [--local [--start-engine]]
 cadri update [--apply]   # download the latest release, or only refresh harness copies
 cadri uninstall
 cadri discover [--json] [--days 30] [--limit 50]
-cadri discover --seed [--json] [--days 60] [--limit 100]   # smaller of the day window and the recency cap; --json includes which git repo to brief
+cadri discover --seed [--json] [--days 60] [--limit 100]   # memory window: smaller of the day window and the recency cap; --json includes which git repo to brief
 cadri show <thread_id>                    # this machine first, then the server (shared teammates' sessions)
 cadri memory context [--harness claude]   # what session start gives the agent
 cadri memory search --query "<words>" [--all-projects]   # a few memory lines and past sessions
@@ -93,6 +93,8 @@ cadri memory clone|path [--scope personal]
 cadri memory write <path> --file f.md -m "message" [--scope personal]
 cadri hook <event> --harness <name>       # run by the harnesses
 ```
+
+`cadri init` and `cadri project link` upload whichever is smaller, the last 90 days or the 500 most recent sessions. `cadri discover --seed` is the memory window: the last 60 days or the 100 most recent, whichever is smaller.
 
 ## Tests
 

@@ -25,7 +25,7 @@ While you're waiting, Cadri has an administrator interface for you to see and co
 
 export const JOIN_PROMPT = `Follow the instructions at ${JOIN_DOCS_URL}
 
-You are joining a team that already has a memory book. Revise that shared book from your sessions. This usually takes several minutes, and longer when the book and the session window are both large. The default window is whichever is smaller: the last 60 days, or the 100 most recent sessions. To use a smaller window, add a line like: only read the last 10 days or 10 sessions, whichever is smaller.`;
+You are joining a team that already has a memory book. Revise that shared book from your sessions. This usually takes several minutes, and longer when the book and the session window are both large. The memory window is whichever is smaller: the last 60 days, or the 100 most recent sessions. The Sessions upload is wider: the last 90 days, or the 500 most recent sessions, whichever is smaller. Only read the memory window. To use a smaller window, add a line like: only read the last 10 days or 10 sessions, whichever is smaller.`;
 
 /** Markdown explainer for the Memories empty / initializing states. */
 export function installExplainer(

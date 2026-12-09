@@ -67,7 +67,7 @@ Otherwise:
 
    If init said the books were not cloned, clone them first, then choose: a markdown file in the team book other than `MEMORY.md` or `README.md` means `cadri-memory-join`. Otherwise `cadri-memory-seed`.
 
-If the user's message names a tighter window, pass it through to that skill. Otherwise the default is whichever is smaller: the last 60 days, or the 100 most recent sessions.
+If the user's message names a tighter memory window, pass it through to that skill. Otherwise memories come from whichever is smaller: the last 60 days, or the 100 most recent sessions. The upload is wider: the last 90 days, or the 500 most recent sessions, whichever is smaller. Read the memory window, not the whole upload.
 
 To remove Cadri's hooks and skills later: `cadri uninstall`.
 

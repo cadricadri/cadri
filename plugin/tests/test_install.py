@@ -796,6 +796,32 @@ class SeedWindowTests(unittest.TestCase):
         self.assertEqual(cli.resolve_discover_bounds(None, None, True), (60, 100))
         self.assertEqual(cli.resolve_discover_bounds(10, 10, True), (10, 10))
 
+    def test_upload_reaches_further_than_the_memory_window(self):
+        now = 1_700_000_000.0
+        day = 24 * 60 * 60
+        recent = [self.ref(f"r{i}", now - day) for i in range(40)]
+        mid = [self.ref(f"m{i}", now - 70 * day) for i in range(20)]
+        old = [self.ref(f"o{i}", now - 100 * day) for i in range(10)]
+        refs = old + mid + recent
+        uploaded, _, _ = cli.select_seed_sessions(refs, now, cli.UPLOAD_DAYS, cli.UPLOAD_LIMIT)
+        memories, _, _ = cli.select_seed_sessions(refs, now, cli.SEED_DAYS, cli.SEED_LIMIT)
+        self.assertEqual((cli.UPLOAD_DAYS, cli.UPLOAD_LIMIT), (90, 500))
+        self.assertEqual((cli.SEED_DAYS, cli.SEED_LIMIT), (60, 100))
+        self.assertEqual({item.thread_id for item in memories}, {f"r{i}" for i in range(40)})
+        self.assertEqual(
+            {item.thread_id for item in uploaded},
+            {f"r{i}" for i in range(40)} | {f"m{i}" for i in range(20)},
+        )
+
+    def test_the_upload_cap_keeps_500_when_the_day_window_is_larger(self):
+        now = 1_700_000_000.0
+        many = [self.ref(f"n{i}", now - i * 60) for i in range(600)]
+        uploaded, in_window, newest = cli.select_seed_sessions(many, now, cli.UPLOAD_DAYS, cli.UPLOAD_LIMIT)
+        memories, _, _ = cli.select_seed_sessions(many, now, cli.SEED_DAYS, cli.SEED_LIMIT)
+        self.assertEqual((in_window, newest, len(uploaded)), (600, 500, 500))
+        self.assertEqual(len(memories), 100)
+        self.assertEqual({item.thread_id for item in memories}, {f"n{i}" for i in range(100)})
+
     def test_seed_discover_skips_the_session_that_is_running_it(self):
         refs = [self.ref("install", 10), self.ref("older", 9)]
         with mock.patch.dict(os.environ, {"CADRI_SESSION_ID": "install"}):

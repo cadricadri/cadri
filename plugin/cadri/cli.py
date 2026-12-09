@@ -39,8 +39,11 @@ from .upload import post_session
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 BACKFILL_MAX_BYTES = 24 * 1024 * 1024
-# Seed from whichever set is smaller. Init uploads that same set. A tighter window on
-# `cadri discover --seed` overrides these.
+# Init and `cadri project link` upload whichever set is smaller.
+UPLOAD_DAYS = 90
+UPLOAD_LIMIT = 500
+# Memories come from whichever set is smaller. `cadri discover --seed` uses these.
+# A tighter window on that command overrides them. The upload window is wider.
 SEED_DAYS = 60
 SEED_LIMIT = 100
 HARNESS_NAMES = {
@@ -428,7 +431,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     print(f"  CLI: {bundles.shim_path()}")
     from . import projects as project_mod
 
-    chosen, in_window, newest = select_seed_sessions(discover_all(), time.time(), SEED_DAYS, SEED_LIMIT)
+    chosen, in_window, newest = select_seed_sessions(discover_all(), time.time(), UPLOAD_DAYS, UPLOAD_LIMIT)
     cwd_root = git_toplevel(Path.cwd())
     project_id = None
     if cwd_root is not None:
@@ -457,7 +460,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             chosen = matching
     print(
         f"Uploading {len(chosen)} sessions "
-        f"({in_window} in the last {SEED_DAYS} days, {newest} most recent) to {base}…"
+        f"({in_window} in the last {UPLOAD_DAYS} days, {newest} most recent) to {base}…"
     )
     summary = upload_sessions(base, chosen, BACKFILL_MAX_BYTES)
     print(
@@ -729,7 +732,7 @@ def cmd_project(args: argparse.Namespace) -> int:
         project_mod.clear_unbound_skip(toplevel, remote)
         print(f"linked {toplevel} -> {project_id}")
     matching = project_mod.sessions_matching_root(
-        select_seed_sessions(discover_all(), time.time(), SEED_DAYS, SEED_LIMIT)[0],
+        select_seed_sessions(discover_all(), time.time(), UPLOAD_DAYS, UPLOAD_LIMIT)[0],
         toplevel,
         remote=remote,
     )

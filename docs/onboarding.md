@@ -72,7 +72,7 @@ sequenceDiagram
     U-->>C: approved
     C->>E: device token (engine binds the sole organization)
     C->>C: install hooks for every agent found
-    C->>E: upload seed window (no project when unlinked)
+    C->>E: upload 90 days or 500 sessions (no project when unlinked)
     alt repo linked
         C->>E: clone team + personal book
         C-->>A: Next: cadri-memory-seed or cadri-memory-join
@@ -89,6 +89,8 @@ sequenceDiagram
 
 `cadri init --local` creates and links a team project for the current repo
 itself, so it always takes the linked branch.
+
+Init and `cadri project link` upload whichever set is smaller: sessions from the last 90 days, or the 500 most recent. Seeding and joining read a smaller set from disk: the last 60 days, or the 100 most recent (`cadri discover --seed`).
 
 ## Invariants
 
