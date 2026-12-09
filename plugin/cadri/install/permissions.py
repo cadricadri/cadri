@@ -320,9 +320,9 @@ def set_cursor_allowlist(home: Path, install: bool) -> str:
         data["terminalAllowlist"] = _with_command(merged)
         write_json(path, data)
         return (
-            f"; `{CURSOR_COMMAND}` is on the command allowlist in {path}, so those commands run "
-            "without asking, including in the background. That file replaces the command allowlist "
-            "in Cursor Settings"
+            f"; nothing to do: `{CURSOR_COMMAND}` is allowlisted in {path}, so memory commands run "
+            "without an approval card, including in the background. Cursor reads allowed commands "
+            "from that file instead of Settings, and any commands you had already allowed were kept"
         )
     added = set(cursor_commands())
     if not added & set(current):

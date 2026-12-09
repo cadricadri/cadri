@@ -302,7 +302,7 @@ class CursorInstallTests(InstallTestCase):
     def test_allowlist_keeps_commands_from_cursor_settings(self):
         self.cursor_settings(["git", "npm"])
         [line] = self.install("cursor")
-        self.assertIn("replaces the command allowlist", line)
+        self.assertIn("instead of Settings", line)
         self.assertEqual(
             self.read(".cursor/permissions.json")["terminalAllowlist"],
             self.memory_commands("git", "npm"),

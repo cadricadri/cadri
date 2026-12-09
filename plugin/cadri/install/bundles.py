@@ -421,9 +421,10 @@ def install_cursor(home: Path) -> str:
     note = permissions.set_cursor(home, install=True)
     # Desktop Cursor sign-in does not authorize the `agent` CLI used for scripted turns.
     return (
-        f"Cursor: plugin at {target} (reload Cursor to load it){note}; "
-        "`agent` CLI auth is separate from the desktop app — run `agent login` or set "
-        "CURSOR_API_KEY before scripted `agent -p` turns"
+        f"Cursor: plugin at {target} (reload Cursor to load the hooks){note}. "
+        "Only if you run scripted turns with the `agent` command: signing into the Cursor app "
+        "does not sign in that command, so run `agent login` or set CURSOR_API_KEY before "
+        "`agent -p`. Skip this if you only use the Cursor app"
     )
 
 
@@ -451,7 +452,12 @@ def install_codex(home: Path) -> str:
     write_text(agent, keeper_toml())
     copy_skills(home / ".agents" / "skills")
     note = permissions.set_codex(base / "config.toml", install=True)
-    return f"Codex: hooks in {base / 'hooks.json'} (open /hooks in Codex once and trust them){note}"
+    return (
+        f"Codex: hooks in {base / 'hooks.json'} "
+        "(they stay off until you trust them. In the ChatGPT desktop app, choose Review hooks "
+        "in the composer, or open Settings → Hooks, and trust the Cadri hooks. "
+        f"`/hooks` is only inside a terminal Codex session){note}"
+    )
 
 
 def uninstall_codex(home: Path) -> bool:

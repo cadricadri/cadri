@@ -470,7 +470,11 @@ def cmd_init(args: argparse.Namespace) -> int:
     print(cloned)
     print(format_repo_choice(choose_repo(roots_for_sessions(chosen), Path.cwd())))
     if "codex" in harnesses:
-        print("Codex runs new hooks only after you trust them: open Codex, type /hooks, and trust the Cadri hooks.")
+        print(
+            "Codex will not run the new Cadri hooks until you trust them, so those sessions stay uncaptured. "
+            "In the ChatGPT desktop app, choose Review hooks in the composer, or open Settings → Hooks, "
+            "and trust the Cadri hooks. /hooks is only a command inside a terminal Codex session, not in the desktop app."
+        )
     if project_id is None:
         print(LINK_NEXT)
         return 0

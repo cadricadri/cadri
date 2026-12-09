@@ -42,7 +42,7 @@ Every harness gets the same four moments:
 |---|---|---|
 | Claude Code | plugin `cadri@cadri` from the local marketplace `~/.cadri/plugins/claude` (hooks in `~/.claude/settings.json` without the `claude` CLI) | SessionStart, UserPromptSubmit, PostToolUse, Stop, PreCompact |
 | Cursor | plugin in `~/.cursor/plugins/local/cadri` | sessionStart, beforeSubmitPrompt, postToolUse, afterFileEdit, afterAgentResponse, stop, preCompact |
-| Codex | `~/.codex/hooks.json`, `~/.codex/agents/cadri-memory-keeper.toml`, skills in `~/.agents/skills` (trust the hooks once in `/hooks`) | SessionStart, UserPromptSubmit, PostToolUse, Stop, PreCompact |
+| Codex | `~/.codex/hooks.json`, `~/.codex/agents/cadri-memory-keeper.toml`, skills in `~/.agents/skills` (trust the hooks once: desktop Settings → Hooks or Review hooks; `/hooks` only in a terminal session) | SessionStart, UserPromptSubmit, PostToolUse, Stop, PreCompact |
 | OpenCode | `~/.config/opencode/plugins/cadri.ts` and `agents/cadri-memory-keeper.md` | context, prompt, compaction, tool `execute.after`, session execution events |
 
 Hooks answer the harness at once and do uploads and pushes in a detached child (log:
