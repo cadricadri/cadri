@@ -1,19 +1,33 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useParams } from "react-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useParams, useSearchParams } from "react-router";
 import { funName } from "../../funNames";
 import { Page } from "../../page";
 import { useSession } from "../../session";
 import { ChatThread } from "./ChatThread";
 import { HarnessLogo } from "./HarnessLogo";
+import { focusMessageIndex, searchTerms } from "./searchHits";
 import { SessionSidebar } from "./SessionSidebar";
 import { shortId, type SessionDetail as Detail } from "./types";
 
 export default function SessionDetail() {
   const session = useSession();
   const { sessionId = "" } = useParams();
+  const [params] = useSearchParams();
   const [detail, setDetail] = useState<Detail | null>(null);
   const [status, setStatus] = useState("Loading…");
   const request = useRef(0);
+  const scrolled = useRef(false);
+
+  const focus = params.get("focus");
+  const query = params.get("q");
+  const terms = useMemo(() => searchTerms(query ?? ""), [query]);
+  const focusIndex = useMemo(() => {
+    if (!detail) {
+      return null;
+    }
+    const index = focusMessageIndex(detail.messages, focus ?? "", terms);
+    return index >= 0 ? index : null;
+  }, [detail, focus, terms]);
 
   const load = useCallback(async () => {
     const id = ++request.current;
@@ -52,8 +66,21 @@ export default function SessionDetail() {
   useEffect(() => {
     setDetail(null);
     setStatus("Loading…");
+    scrolled.current = false;
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (focusIndex === null || scrolled.current) {
+      return;
+    }
+    const node = document.getElementById(`msg-${focusIndex}`);
+    if (!node) {
+      return;
+    }
+    scrolled.current = true;
+    node.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [focusIndex]);
 
   return (
     <Page
@@ -72,7 +99,10 @@ export default function SessionDetail() {
           {status}
         </p>
       ) : null}
-      <Link className="btn ghost btn-back session-back" to="/sessions">
+      <Link
+        className="btn ghost btn-back session-back"
+        to={query ? `/sessions?q=${encodeURIComponent(query)}` : "/sessions"}
+      >
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M19 12H5M11 18l-6-6 6-6" />
         </svg>
@@ -86,6 +116,7 @@ export default function SessionDetail() {
               plans={detail.plans ?? []}
               canvases={detail.canvases ?? []}
               speaker={detail.user_id ? funName(detail.user_id, session.me?.org_id) : "You"}
+              focusIndex={focusIndex}
             />
           </section>
           <SessionSidebar detail={detail} />

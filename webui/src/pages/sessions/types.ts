@@ -74,6 +74,12 @@ export type SessionDetail = SessionRow & {
   canvases?: SessionCanvas[];
 };
 
+/** One hit from `/api/search/sessions`. */
+export type SessionSearchHit = SessionRow & {
+  text: string;
+  truncated: boolean;
+};
+
 export function commitLink(commit: { id: string; book: string }): string {
   const personal = commit.book === "personal" || commit.book === "user";
   return personal
@@ -81,8 +87,22 @@ export function commitLink(commit: { id: string; book: string }): string {
     : `/memories/commits/${commit.id}`;
 }
 
-export function sessionLink(sessionId: string): string {
-  return `/sessions/${encodeURIComponent(sessionId)}`;
+export function sessionLink(
+  sessionId: string,
+  opts?: { q?: string | null; focus?: string | null },
+): string {
+  const path = `/sessions/${encodeURIComponent(sessionId)}`;
+  const params = new URLSearchParams();
+  const q = opts?.q?.trim();
+  const focus = opts?.focus?.trim();
+  if (q) {
+    params.set("q", q);
+  }
+  if (focus) {
+    params.set("focus", focus.slice(0, 160));
+  }
+  const query = params.toString();
+  return query ? `${path}?${query}` : path;
 }
 
 export function shortId(id: string): string {

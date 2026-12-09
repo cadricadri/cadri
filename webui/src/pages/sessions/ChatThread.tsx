@@ -9,11 +9,14 @@ export function ChatThread({
   plans = [],
   canvases = [],
   speaker = "You",
+  focusIndex = null,
 }: {
   messages: ChatMessage[];
   plans?: SessionPlan[];
   canvases?: SessionCanvas[];
   speaker?: string;
+  /** Scroll target from session search; the matching turn is marked. */
+  focusIndex?: number | null;
 }) {
   if (messages.length === 0 && plans.length === 0 && canvases.length === 0) {
     return <p className="memory-empty">This session has no messages Cadri could read.</p>;
@@ -24,7 +27,10 @@ export function ChatThread({
     <ol className="chat-thread">
       {messages.map((message, index) => (
         <Fragment key={index}>
-          <li className={`chat-turn chat-${message.role}`}>
+          <li
+            id={`msg-${index}`}
+            className={`chat-turn chat-${message.role}${focusIndex === index ? " chat-focus" : ""}`}
+          >
             <span className="chat-who">
               {message.role === "user" ? speaker : "Agent"}
               {message.at ? <time dateTime={message.at}>{formatTime(message.at)}</time> : null}

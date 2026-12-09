@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
 import { sessionUserLabel } from "../../funNames";
 import { pollDelay } from "../../poll";
@@ -16,12 +16,14 @@ import {
   distinct,
   matchesFacets,
   readFilters,
+  searchParams,
   UNASSIGNED_PROJECT,
   withFilters,
   type Filters,
 } from "./filters";
 import { SessionFilters } from "./FilterBar";
-import { HarnessBadge } from "./HarnessLogo";
+import { HarnessBadge, harnessInfo } from "./HarnessLogo";
+import { focusSnippet, highlightParts, parseSearchWindow, searchTerms } from "./searchHits";
 import {
   commitLink,
   formatTime,
@@ -30,6 +32,7 @@ import {
   type LinkedCommit,
   type MemoryBook,
   type SessionRow,
+  type SessionSearchHit,
 } from "./types";
 
 /** Matches the memories page: a full seed can run well past a few minutes. */
@@ -48,7 +51,10 @@ export default function SessionList() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [commits, setCommits] = useState<Array<{ at: string; book: MemoryBook }>>([]);
   const [commitsReady, setCommitsReady] = useState(false);
+  const [hits, setHits] = useState<SessionSearchHit[] | null>(null);
+  const [searching, setSearching] = useState(false);
   const request = useRef(0);
+  const searchRequest = useRef(0);
   const emptyPollSince = useRef<number | null>(null);
   useEffect(() => {
     if (phase === "done") {
@@ -152,6 +158,54 @@ export default function SessionList() {
     return () => window.clearTimeout(id);
   }, [seeding, load]);
 
+  const query = filters.q?.trim() || null;
+  const searchQuery = query
+    ? searchParams(filters, now).toString()
+    : "";
+
+  useEffect(() => {
+    if (!searchQuery) {
+      setHits(null);
+      setSearching(false);
+      return;
+    }
+    const id = ++searchRequest.current;
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const response = await fetch(`/api/search/sessions?${searchQuery}`, {
+            headers: session.headers(),
+          });
+          if (id !== searchRequest.current) {
+            return;
+          }
+          if (response.status === 401) {
+            session.unauthorized();
+            return;
+          }
+          if (!response.ok) {
+            throw new Error(`${response.status} ${response.statusText}`);
+          }
+          setHits((await response.json()) as SessionSearchHit[]);
+        } catch (error) {
+          if (id !== searchRequest.current) {
+            return;
+          }
+          setHits([]);
+          setStatus(
+            error instanceof Error ? `Could not search sessions: ${error.message}` : "Could not search sessions.",
+          );
+        } finally {
+          if (id === searchRequest.current) {
+            setSearching(false);
+          }
+        }
+      })();
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery, session]);
+
   const shown = applyFilters(rows, filters, now);
   const ordered = useMemo(() => sortRows(shown, sort), [shown, sort]);
   const chartRows = rows.filter((row) => matchesFacets(row, filters));
@@ -189,7 +243,11 @@ export default function SessionList() {
   const uploadsStale = phase === "done" && myLastUpload !== null && now - myLastUpload > STALE_UPLOAD_MS;
 
   const filtered = shown.length !== rows.length;
-  const count = `${shown.length} session${shown.length === 1 ? "" : "s"}${filtered ? ` of ${rows.length}` : ""}.`;
+  const count = query
+    ? searching
+      ? "Searching…"
+      : `${hits?.length ?? 0} match${(hits?.length ?? 0) === 1 ? "" : "es"}.`
+    : `${shown.length} session${shown.length === 1 ? "" : "s"}${filtered ? ` of ${rows.length}` : ""}.`;
 
   return (
     <Page title="Sessions">
@@ -252,7 +310,21 @@ export default function SessionList() {
               page updates when they land.
             </p>
           ) : null}
-          {rows.length > 0 ? (
+          {query ? (
+            <SearchResults
+              hits={hits}
+              searching={searching}
+              query={query}
+              onOpen={(hit) =>
+                navigate(
+                  sessionLink(hit.session_id, {
+                    q: query,
+                    focus: focusSnippet(hit.text),
+                  }),
+                )
+              }
+            />
+          ) : rows.length > 0 ? (
             <div className="table-scroll">
               <table className="session-table">
                 <thead>
@@ -347,6 +419,81 @@ export default function SessionList() {
         </>
       )}
     </Page>
+  );
+}
+
+function SearchResults({
+  hits,
+  searching,
+  query,
+  onOpen,
+}: {
+  hits: SessionSearchHit[] | null;
+  searching: boolean;
+  query: string;
+  onOpen: (hit: SessionSearchHit) => void;
+}) {
+  const terms = useMemo(() => searchTerms(query), [query]);
+  if (searching && hits === null) {
+    return <p className="memory-empty">Searching…</p>;
+  }
+  if (!hits || hits.length === 0) {
+    return <p className="memory-empty">No sessions matched that search.</p>;
+  }
+  return (
+    <ul className="session-search-hits">
+      {hits.map((hit) => {
+        const turns = parseSearchWindow(hit.text);
+        const meta = [
+          shortId(hit.session_id),
+          harnessInfo(hit.harness).label,
+          hit.model,
+          formatTime(hit.started_at),
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return (
+          <li key={hit.session_id}>
+            <button type="button" className="session-search-hit" onClick={() => onOpen(hit)}>
+              <div className="session-search-meta">{meta}</div>
+              {hit.truncated ? <p className="session-search-ellipsis">…</p> : null}
+              <ol className="session-search-thread chat-thread">
+                {turns.map((turn, index) => (
+                  <li
+                    key={index}
+                    className={
+                      turn.role === "user"
+                        ? "chat-turn chat-user"
+                        : turn.role === "assistant"
+                          ? "chat-turn chat-assistant"
+                          : "chat-turn session-search-other"
+                    }
+                  >
+                    <span className="chat-who">{turn.label}</span>
+                    <div className="chat-bubble">
+                      <p className="chat-plain">
+                        <Highlighted text={turn.text} terms={terms} />
+                      </p>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+              {hit.truncated ? <p className="session-search-ellipsis">…</p> : null}
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function Highlighted({ text, terms }: { text: string; terms: string[] }) {
+  return (
+    <>
+      {highlightParts(text, terms).map((part, index) =>
+        part.hit ? <mark key={index}>{part.text}</mark> : <Fragment key={index}>{part.text}</Fragment>,
+      )}
+    </>
   );
 }
 

@@ -12,6 +12,8 @@ export type Filters = {
   user: string | null;
   /** Project id, or `__unassigned__` for sessions with no project. */
   project: string | null;
+  /** Full-text query for `/api/search/sessions`. */
+  q: string | null;
 };
 
 export const UNASSIGNED_PROJECT = "__unassigned__";
@@ -37,6 +39,7 @@ export function readFilters(params: URLSearchParams): Filters {
     const value = params.get(key);
     return value && DAY_KEY.test(value) ? value : null;
   };
+  const q = params.get("q");
   return {
     range: range && RANGES.includes(range) ? range : "all",
     from: day("from"),
@@ -45,6 +48,7 @@ export function readFilters(params: URLSearchParams): Filters {
     model: params.get("model") || null,
     user: params.get("user") || null,
     project: params.get("project") || null,
+    q: q && q.length > 0 ? q : null,
   };
 }
 
@@ -151,4 +155,34 @@ export function distinct(rows: SessionRow[], pick: (row: SessionRow) => string |
     }
   }
   return [...seen].sort((left, right) => left.localeCompare(right));
+}
+
+/** Query string for `/api/search/sessions`, including the list filters the engine understands. */
+export function searchParams(filters: Filters, now: number, limit = 10): URLSearchParams {
+  const params = new URLSearchParams();
+  const q = filters.q?.trim();
+  if (q) {
+    params.set("q", q);
+  }
+  params.set("limit", String(limit));
+  if (filters.project) {
+    params.set("project_id", filters.project);
+  }
+  if (filters.harness) {
+    params.set("harness", filters.harness);
+  }
+  if (filters.model) {
+    params.set("model", filters.model);
+  }
+  if (filters.user) {
+    params.set("user_id", filters.user);
+  }
+  const window = timeWindow(filters, now);
+  if (window.start !== null) {
+    params.set("from", new Date(window.start).toISOString());
+  }
+  if (filters.range !== "all") {
+    params.set("to", new Date(window.end).toISOString());
+  }
+  return params;
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SessionRow } from "./types";
-import { applyFilters, readFilters, timeWindow, withFilters } from "./filters";
+import { applyFilters, readFilters, searchParams, timeWindow, withFilters } from "./filters";
 
 function filters(overrides: Partial<ReturnType<typeof readFilters>> = {}) {
   return {
@@ -11,6 +11,7 @@ function filters(overrides: Partial<ReturnType<typeof readFilters>> = {}) {
     model: null,
     user: null,
     project: null,
+    q: null,
     ...overrides,
   };
 }
@@ -94,5 +95,18 @@ describe("session filters", () => {
     expect(
       applyFilters(rows, filters({ project: "__unassigned__" }), now).map((item) => item.session_id),
     ).toEqual(["c"]);
+  });
+
+  it("builds search params from the list filters", () => {
+    const params = searchParams(
+      filters({ q: " webhook ", project: "proj_1", harness: "cursor", range: "7d" }),
+      now,
+    );
+    expect(params.get("q")).toBe("webhook");
+    expect(params.get("project_id")).toBe("proj_1");
+    expect(params.get("harness")).toBe("cursor");
+    expect(params.get("limit")).toBe("10");
+    expect(params.get("from")).toMatch(/^2026-11-/);
+    expect(params.get("to")).toMatch(/^2026-11-/);
   });
 });

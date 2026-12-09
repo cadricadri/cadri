@@ -2303,6 +2303,7 @@ a.author-mark:hover span {
 }
 
 .filter-select select,
+.filter-select input,
 .range-inputs input {
   width: 100%;
   min-width: 0;
@@ -2313,6 +2314,91 @@ a.author-mark:hover span {
   color: var(--ink);
   font: inherit;
   font-size: 14px;
+}
+
+.session-search {
+  max-width: 36rem;
+}
+
+.session-search-hits {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 12px;
+}
+
+.session-search-hit {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--paper);
+  color: inherit;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+.session-search-hit:hover,
+.session-search-hit:focus-visible {
+  border-color: var(--ink);
+  outline: none;
+}
+
+.session-search-meta {
+  color: var(--mute);
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.session-search-thread {
+  gap: 10px;
+  max-height: 16rem;
+  overflow: auto;
+}
+
+.session-search-thread .chat-turn {
+  max-width: min(36rem, 92%);
+}
+
+.session-search-thread .chat-bubble {
+  padding: 8px 12px;
+  font-size: 13px;
+}
+
+.session-search-thread .chat-who {
+  font-size: 11px;
+}
+
+.session-search-other {
+  justify-self: stretch;
+  max-width: 100%;
+}
+
+.session-search-other .chat-bubble {
+  background: color-mix(in srgb, var(--ink) 4%, var(--paper));
+}
+
+.session-search-ellipsis {
+  margin: 0;
+  color: var(--mute);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.session-search-hit mark {
+  padding: 0 0.12em;
+  border-radius: 2px;
+  background: #f5d36b;
+  color: #1a1a1a;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
 }
 
 /* Sessions: table */
@@ -2716,6 +2802,11 @@ a.author-mark:hover span {
 
 .chat-assistant {
   justify-self: start;
+}
+
+.chat-turn.chat-focus .chat-bubble {
+  outline: 2px solid var(--pink);
+  outline-offset: 2px;
 }
 
 .chat-who {
