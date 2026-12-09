@@ -230,13 +230,32 @@ def matched_files(found: list[Mention]) -> int:
     return len({(str(hit.book.path), hit.path) for mention in found for hit in mention.shown})
 
 
-def format_hit(hit: Hit, messages: dict[str, str] | None = None, indent: str = "  ") -> str:
+def format_hit(
+    hit: Hit,
+    info: provenance.LineInfo | None = None,
+    indent: str = "  ",
+) -> str:
     """One search line with an optional `(date, source)` from git blame."""
     text = hit.text if len(hit.text) <= SNIPPET_CHARS else hit.text[:SNIPPET_CHARS].rstrip() + "…"
     scope = getattr(hit.book, "label", "memory")
-    when = provenance.annotate(provenance.line_info(hit.book, hit.path, hit.line, messages))
+    when = provenance.annotate(info)
     mark = f" {when}" if when else ""
     return f"{indent}[{scope}] {hit.book.path / hit.path}:{hit.line}{mark}: {text}"
+
+
+def hit_provenance(hits: list[Hit]) -> dict[tuple[str, str, int], provenance.LineInfo]:
+    """Blame every hit once, grouped by book so parallel blames share one message fetch."""
+    by_book: dict[str, tuple[Book, list[tuple[str, int]]]] = {}
+    for hit in hits:
+        key = str(hit.book.path)
+        _book, locations = by_book.setdefault(key, (hit.book, []))
+        locations.append((hit.path, hit.line))
+    out: dict[tuple[str, str, int], provenance.LineInfo] = {}
+    for book, locations in by_book.values():
+        messages: dict[str, str] = {}
+        for (relative, line), info in provenance.line_infos(book, locations, messages).items():
+            out[(str(book.path), relative, line)] = info
+    return out
 
 
 def render(books: list[Book], prompt: str) -> str:
@@ -245,12 +264,14 @@ def render(books: list[Book], prompt: str) -> str:
     count = matched_files(found)
     if count == 0:
         return ""
-    messages: dict[str, str] = {}
+    hits = [hit for mention in found for hit in mention.shown]
+    infos = hit_provenance(hits)
     lines = [status_line(count), ""]
     for mention in found:
         lines.append(f"- {mention.term}")
         for hit in mention.shown:
-            lines.append(format_hit(hit, messages))
+            info = infos.get((str(hit.book.path), hit.path, hit.line))
+            lines.append(format_hit(hit, info))
         extra = mention.total - len(mention.shown)
         if extra:
             lines.append(f"  … {extra} more for {mention.term}")

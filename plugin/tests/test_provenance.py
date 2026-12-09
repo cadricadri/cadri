@@ -110,8 +110,12 @@ HITS = 9
 BUILD_COLD_MS = 100
 BUILD_WARM_MS = 20
 FILE_DATES_MS = 50
-RENDER_MS = 100
+# Nine files blamed in parallel plus one commit-message fetch (~28 ms local).
+RENDER_MS = 45
 LINE_INFO_MS = 30
+# Many lines in one file should stay near a single git blame (~14 ms local).
+SAME_FILE_HITS = 9
+SAME_FILE_MS = 35
 
 
 @unittest.skipUnless(os.environ.get("CADRI_BENCH"), "set CADRI_BENCH=1 to run")
@@ -206,6 +210,26 @@ class ProvenanceBench(unittest.TestCase):
         print(f"\nline_info (1 line): {ms:.1f} ms")
         self.assertIsNotNone(info)
         self.assertLess(ms, LINE_INFO_MS, f"line_info took {ms:.1f} ms")
+
+    def test_many_lines_in_one_file_share_a_blame(self):
+        relative = "components/batch/many-lines.md"
+        write(
+            self.root,
+            relative,
+            "---\ndescription: Many lines in one file.\n---\n"
+            + "\n".join(f"batch line {index}" for index in range(1, SAME_FILE_HITS + 1))
+            + "\n",
+        )
+        run(self.root, "add", relative)
+        run(self.root, "commit", "--quiet", "-m", "More lines\n\nSources: cursor:bench2\n")
+        locations = [(relative, line) for line in range(4, 4 + SAME_FILE_HITS)]
+        provenance.line_infos(self.book, locations)
+        started = time.perf_counter()
+        found = provenance.line_infos(self.book, locations)
+        ms = self._ms(started)
+        print(f"\nline_infos ({SAME_FILE_HITS} lines, 1 file): {ms:.1f} ms")
+        self.assertEqual(len(found), SAME_FILE_HITS)
+        self.assertLess(ms, SAME_FILE_MS, f"same-file line_infos took {ms:.1f} ms")
 
 
 if __name__ == "__main__":

@@ -108,11 +108,12 @@ def render_search(base: str, query: str, cwd: str | Path | None = None, all_proj
     books = [book for book in bk.local_books(base, cwd=cwd) if book.path.is_dir()]
     found = recall.mentions(books, query, per_term=1, max_terms=MEMORY_LINES)
     if found:
-        messages: dict[str, str] = {}
+        hits = [hit for mention in found for hit in mention.shown]
+        infos = recall.hit_provenance(hits)
         lines = ["## Memory"]
-        for mention in found:
-            for hit in mention.shown:
-                lines.append(recall.format_hit(hit, messages, indent=""))
+        for hit in hits:
+            info = infos.get((str(hit.book.path), hit.path, hit.line))
+            lines.append(recall.format_hit(hit, info, indent=""))
         parts.append("\n".join(lines))
     project_id = None if all_projects else bk.resolve_project_id(base, cwd=cwd)
     try:
