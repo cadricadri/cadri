@@ -87,6 +87,7 @@ fn assemble_db(
         .route("/api/transcripts", get(list_sessions).post(post_session))
         .route("/api/transcripts/{session_id}", get(get_session))
         .route("/api/memories", get(get_memories))
+        .route("/api/memories/quiet", get(get_quiet_memories))
         .route("/api/memories/tree", get(get_memory_tree))
         .route("/api/memories/blob/{sha}", get(get_memory_blob))
         .route("/api/memories/tip", get(get_memory_tip))
@@ -598,6 +599,19 @@ async fn get_memories(
     let service = state.memories.clone();
     let store = blocking(move || service.read_store(&repo_id)).await?;
     Ok(Json(store))
+}
+
+/// Book-relative paths shown often and never opened. Prompt-time recall skips them.
+async fn get_quiet_memories(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+) -> Result<Json<Value>, ApiError> {
+    let paths = state
+        .db
+        .quiet_memory_paths(&identity.org_id)
+        .await
+        .map_err(database_error)?;
+    Ok(Json(json!({ "paths": paths })))
 }
 
 fn tip_etag(tip: Option<&str>) -> String {

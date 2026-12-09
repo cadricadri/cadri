@@ -248,6 +248,7 @@ mod tests {
                 source: "Write".to_string(),
                 after_message: 7,
             }],
+            ..SessionView::default()
         };
         assert_eq!(
             document(&view),

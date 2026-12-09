@@ -15,8 +15,12 @@ use crate::transcript;
 /// `transcripts` to `sessions`. Version 4 renames that table. Version 5 is the sessions
 /// table with a `cwd` column; version 6 drops it. Version 7 keeps the parsed chat,
 /// plans, and tool names, and drops the raw transcript. Version 9 adds the session search
-/// index. Versions 2 and 3 predate the reset to 1 and are dropped.
-pub const SCHEMA_VERSION: i64 = 9;
+/// index. Version 10 records which memory files a session showed and opened. Versions 2
+/// and 3 predate the reset to 1 and are dropped.
+pub const SCHEMA_VERSION: i64 = 10;
+
+/// Shown in this many sessions with no open → stop surfacing the file at prompt time.
+pub const QUIET_SHOWN_SESSIONS: i64 = 5;
 
 /// SQLite full-text search is an FTS5 virtual table; it cannot be a column on `sessions`.
 /// FTS5 rows are keyed by an integer rowid. `sessions` has a text primary key, so its
@@ -191,6 +195,12 @@ pub(crate) struct SessionView {
     pub plans: Vec<transcript::Plan>,
     #[serde(default)]
     pub canvases: Vec<transcript::Canvas>,
+    /// Book-relative memory paths the agent Read or edited in this session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_opened: Vec<String>,
+    /// Book-relative memory paths a Cadri search result listed in this session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_shown: Vec<String>,
 }
 
 impl SessionView {
@@ -200,6 +210,8 @@ impl SessionView {
             tool_calls: parsed.tool_calls,
             plans: parsed.plans,
             canvases: parsed.canvases,
+            memory_opened: parsed.memory_opened,
+            memory_shown: parsed.memory_shown,
         }
     }
 }
@@ -299,7 +311,7 @@ pub fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
                 true
             }
             5..=7 => true,
-            8 => false,
+            8 | 9 => false,
             _ => {
                 transaction.execute_batch(
                     "DROP TABLE IF EXISTS transcripts;
@@ -308,7 +320,8 @@ pub fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
                      DROP TABLE IF EXISTS session_search_ids;
                      DROP TABLE IF EXISTS projects;
                      DROP TABLE IF EXISTS project_members;
-                     DROP TABLE IF EXISTS memory_repos;",
+                     DROP TABLE IF EXISTS memory_repos;
+                     DROP TABLE IF EXISTS memory_file_events;",
                 )?;
                 transaction.execute_batch(&schema::sqlite_script(&schema::SESSIONS, false))?;
                 false
@@ -318,6 +331,7 @@ pub fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
             project_sessions(&transaction)?;
         }
         ensure_project_schema(&transaction)?;
+        ensure_memory_file_events(&transaction)?;
         for statement in schema::index_statements(&schema::SESSIONS, schema::Dialect::Sqlite, true)
         {
             transaction.execute_batch(&format!("{statement};"))?;
@@ -343,6 +357,8 @@ fn check_session_schema(connection: &Connection) -> rusqlite::Result<()> {
         .map_err(rusqlite::Error::InvalidColumnName)?;
     schema::check_sqlite(connection, &schema::PROJECT_MEMBERS)
         .map_err(rusqlite::Error::InvalidColumnName)?;
+    schema::check_sqlite(connection, &schema::MEMORY_FILE_EVENTS)
+        .map_err(rusqlite::Error::InvalidColumnName)?;
     let search_tables: i64 = connection.query_row(
         "SELECT COUNT(*) FROM sqlite_master
          WHERE type = 'table' AND name IN ('session_search', 'session_search_ids')",
@@ -355,6 +371,10 @@ fn check_session_schema(connection: &Connection) -> rusqlite::Result<()> {
         ));
     }
     Ok(())
+}
+
+fn ensure_memory_file_events(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(&schema::sqlite_script(&schema::MEMORY_FILE_EVENTS, true))
 }
 
 /// Rebuild the search index from every stored session's parsed chat.
@@ -644,6 +664,8 @@ pub(crate) struct SessionWrite {
     pub has_writes: bool,
     pub summary_model: Option<String>,
     pub search_text: String,
+    pub memory_opened: Vec<String>,
+    pub memory_shown: Vec<String>,
 }
 
 pub(crate) fn session_write(incoming: &IncomingSession) -> SessionWrite {
@@ -672,6 +694,8 @@ pub(crate) fn session_write(incoming: &IncomingSession) -> SessionWrite {
         tool_counts: summary.tool_counts,
         has_writes: summary.has_writes,
         summary_model: summary.model,
+        memory_opened: view.memory_opened,
+        memory_shown: view.memory_shown,
     }
 }
 
@@ -864,6 +888,18 @@ pub(crate) fn upsert(
     if let Err(err) = index_session(connection, org_id, &write.thread_id, &write.search_text) {
         eprintln!("failed to index session {}: {err}", write.thread_id);
     }
+    if let Err(err) = record_memory_events(
+        connection,
+        org_id,
+        &write.thread_id,
+        &write.memory_shown,
+        &write.memory_opened,
+    ) {
+        eprintln!(
+            "failed to record memory events for {}: {err}",
+            write.thread_id
+        );
+    }
 
     let session = connection.query_row(
         &schema::session_by_id(schema::Dialect::Sqlite),
@@ -874,6 +910,63 @@ pub(crate) fn upsert(
         crate::telemetry::observe_session(write.bytes as u64);
     }
     Ok(session)
+}
+
+/// Replace one session's shown/opened memory paths. Re-uploads must not double-count.
+pub(crate) fn record_memory_events(
+    connection: &Connection,
+    org_id: &str,
+    session_id: &str,
+    shown: &[String],
+    opened: &[String],
+) -> rusqlite::Result<()> {
+    connection.execute(
+        "DELETE FROM memory_file_events WHERE org_id = ?1 AND session_id = ?2",
+        params![org_id, session_id],
+    )?;
+    let mut paths: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    for path in shown {
+        if !path.is_empty() {
+            paths.entry(path.clone()).or_default().0 = true;
+        }
+    }
+    for path in opened {
+        if !path.is_empty() {
+            paths.entry(path.clone()).or_default().1 = true;
+        }
+    }
+    for (path, (was_shown, was_opened)) in paths {
+        connection.execute(
+            "INSERT INTO memory_file_events (org_id, session_id, path, shown, opened)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                org_id,
+                session_id,
+                path,
+                was_shown as i64,
+                was_opened as i64
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Memory files shown often and never opened. Prompt-time recall skips these.
+pub(crate) fn quiet_memory_paths(
+    connection: &Connection,
+    org_id: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut statement = connection.prepare(
+        "SELECT path FROM memory_file_events
+         WHERE org_id = ?1
+         GROUP BY path
+         HAVING SUM(shown) >= ?2 AND SUM(opened) = 0
+         ORDER BY path",
+    )?;
+    let rows = statement.query_map(params![org_id, QUIET_SHOWN_SESSIONS], |row| {
+        row.get::<_, String>(0)
+    })?;
+    rows.collect()
 }
 
 pub(crate) fn list(connection: &Connection, org_id: &str) -> rusqlite::Result<Vec<SessionRecord>> {
@@ -1527,5 +1620,56 @@ mod tests {
         assert!(shown.starts_with("line "));
         assert!(shown.ends_with('…'));
         assert!(shown.chars().count() <= PREVIEW_CHARS + 1);
+    }
+
+    #[test]
+    fn quiet_paths_need_many_shows_and_no_opens() {
+        let connection = open_in_memory().unwrap();
+        for index in 0..QUIET_SHOWN_SESSIONS {
+            record_memory_events(
+                &connection,
+                "org",
+                &format!("s{index}"),
+                &["noise.md".into()],
+                &[],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            quiet_memory_paths(&connection, "org").unwrap(),
+            vec!["noise.md"]
+        );
+        record_memory_events(
+            &connection,
+            "org",
+            "reader",
+            &["noise.md".into()],
+            &["noise.md".into()],
+        )
+        .unwrap();
+        assert!(quiet_memory_paths(&connection, "org").unwrap().is_empty());
+    }
+
+    #[test]
+    fn reupload_replaces_a_session_memory_events() {
+        let connection = open_in_memory().unwrap();
+        record_memory_events(&connection, "org", "s1", &["a.md".into()], &[]).unwrap();
+        record_memory_events(&connection, "org", "s1", &["b.md".into()], &["b.md".into()]).unwrap();
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM memory_file_events WHERE org_id = 'org' AND session_id = 's1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        let opened: i64 = connection
+            .query_row(
+                "SELECT opened FROM memory_file_events WHERE path = 'b.md'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(opened, 1);
     }
 }

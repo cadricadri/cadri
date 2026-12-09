@@ -191,7 +191,7 @@ def session_start(inp: HookInput, adapter: Adapter) -> Result:
 
 
 def recall_block(books: list[bk.Book], prompt: str, session_id: str | None, harness: str) -> str:
-    found = recall.mentions(books, prompt)
+    found = recall.mentions(books, prompt, quiet=recall.quiet_paths())
     count = recall.matched_files(found)
     if count == 0:
         return ""

@@ -283,19 +283,21 @@ pub static SEEN_USERS: Table = Table {
     indexes: &[],
 };
 
-/// Organizations this engine created for a user. Used to drop an empty duplicate
-/// when an invite or a second pod also created one.
-pub static PROVISIONED_ORGS: Table = Table {
-    name: "provisioned_orgs",
+/// Per-session memory file exposure. `shown` / `opened` are 0 or 1. Quiet files are
+/// those shown in enough sessions with no open across the org.
+pub static MEMORY_FILE_EVENTS: Table = Table {
+    name: "memory_file_events",
     columns: &[
         text_required("org_id"),
-        text_required("user_id"),
-        int_required("created_at"),
+        text_required("session_id"),
+        text_required("path"),
+        int_default("shown"),
+        int_default("opened"),
     ],
-    primary_key: &["org_id"],
+    primary_key: &["org_id", "session_id", "path"],
     indexes: &[Index {
-        name: "provisioned_orgs_user",
-        columns: "user_id",
+        name: "memory_file_events_org_path",
+        columns: "org_id, path",
         gin: false,
     }],
 };
@@ -307,7 +309,7 @@ pub const TABLES: &[&Table] = &[
     &BILLING,
     &BILLING_EVENTS,
     &SEEN_USERS,
-    &PROVISIONED_ORGS,
+    &MEMORY_FILE_EVENTS,
 ];
 
 /// Soft product cap; creating the next project returns `project_limit`.

@@ -106,7 +106,9 @@ def render_search(base: str, query: str, cwd: str | Path | None = None, all_proj
     """A few memory lines and a few past sessions that match `query`."""
     parts = []
     books = [book for book in bk.local_books(base, cwd=cwd) if book.path.is_dir()]
-    found = recall.mentions(books, query, per_term=1, max_terms=MEMORY_LINES)
+    found = recall.mentions(
+        books, query, per_term=1, max_terms=MEMORY_LINES, quiet=recall.quiet_paths(base)
+    )
     if found:
         hits = [hit for mention in found for hit in mention.shown]
         infos = recall.hit_provenance(hits)

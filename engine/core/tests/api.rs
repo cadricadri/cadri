@@ -2175,3 +2175,63 @@ async fn session_search_takes_the_session_list_filters() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
+
+#[tokio::test]
+async fn quiet_memory_paths_follow_shown_versus_opened() {
+    let app = app(Arc::new(NoAuth));
+    let memory = "/Users/a/.cadri/memory/h/o/p/team/noise.md";
+    let shown = format!("[team] {memory}:1: ignore this\n");
+    let content = |session: &str, open: bool| {
+        let mut lines = vec![
+            json!({
+                "role": "user",
+                "message": {"content": [{"type": "text", "text": format!("<user_query>{session}</user_query>")}]}
+            })
+            .to_string(),
+            json!({
+                "role": "assistant",
+                "message": {"content": [
+                    {"type": "tool_use", "name": "cadri_search", "input": {"query": "noise"}},
+                ]}
+            })
+            .to_string(),
+            json!({
+                "role": "user",
+                "message": {"content": [{"type": "tool_result", "content": shown}]}
+            })
+            .to_string(),
+        ];
+        if open {
+            lines.push(
+                json!({
+                    "role": "assistant",
+                    "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"path": memory}}]}
+                })
+                .to_string(),
+            );
+        }
+        lines.join("\n")
+    };
+    for index in 0..db::QUIET_SHOWN_SESSIONS {
+        let (status, _, body) = send(
+            &app,
+            post_session(
+                &format!("show-{index}"),
+                &content(&format!("show {index}"), false),
+                &[],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, _, body) = send(&app, get_request("/api/memories/quiet", &[])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paths"], json!(["noise.md"]));
+
+    let (status, _, body) =
+        send(&app, post_session("opened", &content("open it", true), &[])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = send(&app, get_request("/api/memories/quiet", &[])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paths"], json!([]));
+}

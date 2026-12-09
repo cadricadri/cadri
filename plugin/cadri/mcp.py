@@ -35,7 +35,7 @@ def search_text(session_id: str | None, harness: str | None, prompt: str | None,
     if not text:
         return ""
     books = [book for book in bk.local_books(url or auth.server_url(), cwd=cwd) if book.path.is_dir()]
-    body = recall.render(books, text)
+    body = recall.render(books, text, quiet=recall.quiet_paths(url or auth.server_url()))
     if not body:
         return ""
     reminder = context.reminder()

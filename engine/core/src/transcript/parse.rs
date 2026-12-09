@@ -38,6 +38,9 @@ pub struct ToolCall {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
+    /// Absolute path when the tool named a file (Read, Write, Edit, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// A design the person and the agent wrote down before building. Tool calls stay
@@ -61,6 +64,10 @@ pub struct Parsed {
     pub plans: Vec<Plan>,
     pub canvases: Vec<super::canvas::Canvas>,
     pub model: Option<String>,
+    /// Memory book paths (relative) the agent opened with Read.
+    pub memory_opened: Vec<String>,
+    /// Memory book paths (relative) a search result showed the agent.
+    pub memory_shown: Vec<String>,
     /// Earliest and latest timestamps seen on any line, including hidden tool output.
     span: Option<(String, String)>,
     /// A tool call came after the latest assistant text.
@@ -254,6 +261,7 @@ fn parse_claude(value: &Value, parsed: &mut Parsed) {
                     Some("tool_use") | Some("server_tool_use") => {
                         note_tool(parsed, block.get("name"), block.get("input"), at.clone())
                     }
+                    Some("tool_result") => note_shown(parsed, tool_result_text(block).as_deref()),
                     _ => {}
                 }
             }
@@ -292,8 +300,28 @@ fn parse_cursor(value: &Value, parsed: &mut Parsed) {
                 }
             }
             Some("tool_use") => note_tool(parsed, block.get("name"), block.get("input"), None),
+            Some("tool_result") => note_shown(parsed, tool_result_text(block).as_deref()),
             _ => {}
         }
+    }
+}
+
+fn tool_result_text(block: &Value) -> Option<String> {
+    match block.get("content") {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Array(parts)) => {
+            let text = parts
+                .iter()
+                .filter_map(|part| {
+                    part.get("text")
+                        .and_then(Value::as_str)
+                        .or_else(|| part.as_str())
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!text.is_empty()).then_some(text)
+        }
+        _ => None,
     }
 }
 
@@ -336,10 +364,29 @@ fn parse_codex(
             at,
         ),
         (Some("response_item"), Some("local_shell_call")) => {
-            push_tool(parsed, Some(&Value::from("shell")), at)
+            push_tool(parsed, Some(&Value::from("shell")), None, at)
         }
         (Some("response_item"), Some("web_search_call")) => {
-            push_tool(parsed, Some(&Value::from("web_search")), at)
+            push_tool(parsed, Some(&Value::from("web_search")), None, at)
+        }
+        (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
+            let owned = match &payload["output"] {
+                Value::String(text) => Some(text.clone()),
+                Value::Array(parts) => {
+                    let joined = parts
+                        .iter()
+                        .filter_map(|part| {
+                            part.get("text")
+                                .and_then(Value::as_str)
+                                .or_else(|| part.as_str())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    (!joined.is_empty()).then_some(joined)
+                }
+                _ => None,
+            };
+            note_shown(parsed, owned.as_deref());
         }
         (Some("event_msg"), Some(event @ ("user_message" | "agent_message"))) => {
             let role = if event == "user_message" {
@@ -447,6 +494,11 @@ fn parse_opencode(content: &str, parsed: &mut Parsed) -> bool {
                             .or_else(|| part.get("input")),
                         tool_at,
                     );
+                    let output = part
+                        .get("state")
+                        .and_then(|state| state.get("output"))
+                        .and_then(Value::as_str);
+                    note_shown(parsed, output);
                 }
                 _ => {}
             }
@@ -524,19 +576,53 @@ fn push_after(messages: &mut Vec<Message>, next: Message, after_tool: bool) {
     messages.push(next);
 }
 
-fn push_tool(parsed: &mut Parsed, name: Option<&Value>, at: Option<String>) {
+fn tool_path(input: Option<&Value>) -> Option<String> {
+    let owned = object_input(input);
+    let data = owned.as_ref().or(input)?;
+    string_field(
+        data,
+        &[
+            "path",
+            "file_path",
+            "filePath",
+            "filepath",
+            "target_file",
+            "file",
+        ],
+    )
+    .map(str::to_string)
+}
+
+fn push_tool(parsed: &mut Parsed, name: Option<&Value>, input: Option<&Value>, at: Option<String>) {
     parsed.saw(at.as_deref());
     parsed.tool_since_text = true;
     if let Some(name) = name.and_then(Value::as_str).filter(|name| !name.is_empty()) {
+        let path = tool_path(input);
+        let key = tool_key(name);
+        if key == "read" || WRITE_TOOLS.contains(&key.as_str()) {
+            if let Some(relative) = path.as_deref().and_then(memory_relative) {
+                push_unique(&mut parsed.memory_opened, relative);
+            }
+        }
         parsed.tool_calls.push(ToolCall {
             name: name.to_string(),
             at,
+            path,
         });
     }
 }
 
+fn note_shown(parsed: &mut Parsed, text: Option<&str>) {
+    let Some(text) = text else {
+        return;
+    };
+    for relative in memory_shown_in(text) {
+        push_unique(&mut parsed.memory_shown, relative);
+    }
+}
+
 fn note_tool(parsed: &mut Parsed, name: Option<&Value>, input: Option<&Value>, at: Option<String>) {
-    push_tool(parsed, name, at);
+    push_tool(parsed, name, input, at);
     let Some(name) = name.and_then(Value::as_str).filter(|name| !name.is_empty()) else {
         return;
     };
@@ -549,6 +635,68 @@ fn note_tool(parsed: &mut Parsed, name: Option<&Value>, input: Option<&Value>, a
         canvas.after_message = after_message;
         upsert_canvas(parsed, canvas);
     }
+}
+
+fn push_unique(list: &mut Vec<String>, value: String) {
+    if !list.iter().any(|seen| seen == &value) {
+        list.push(value);
+    }
+}
+
+/// Book-relative path inside a Cadri memory clone, when `path` points at one.
+pub fn memory_relative(path: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    if let Some(index) = path.rfind("/team/") {
+        let relative = path[index + "/team/".len()..].trim_start_matches('/');
+        if !relative.is_empty() && relative.ends_with(".md") {
+            return Some(relative.to_string());
+        }
+    }
+    if let Some(user) = path.find("/user-") {
+        let after = &path[user + 1..];
+        if let Some(slash) = after.find('/') {
+            let relative = after[slash + 1..].trim_start_matches('/');
+            if !relative.is_empty() && relative.ends_with(".md") {
+                return Some(relative.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Paths a Cadri search result listed, from tool output or pasted search text.
+pub fn memory_shown_in(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("[team]")
+            .or_else(|| trimmed.strip_prefix("[personal]"))
+            .map(str::trim)
+        else {
+            continue;
+        };
+        // `absolute/or/relative.md:12 (date, source): snippet`
+        let path_part = rest.split(':').next().unwrap_or("").trim();
+        let path = path_part
+            .split_whitespace()
+            .next()
+            .unwrap_or(path_part)
+            .trim();
+        if let Some(relative) = memory_relative(path) {
+            push_unique(&mut found, relative);
+            continue;
+        }
+        let relative = path.trim_start_matches("./");
+        if !relative.is_empty()
+            && relative.ends_with(".md")
+            && !relative.starts_with('/')
+            && !relative.contains("..")
+        {
+            push_unique(&mut found, relative.to_string());
+        }
+    }
+    found
 }
 
 /// A later edit of the same canvas file replaces the earlier card.
@@ -1291,5 +1439,77 @@ mod tests {
             "\nuse <b>bold</b> here"
         );
         assert_eq!(strip_tag_blocks("<unclosed>\nhello"), "<unclosed>\nhello");
+    }
+
+    #[test]
+    fn memory_relative_reads_team_and_personal_clones() {
+        assert_eq!(
+            memory_relative("/Users/a/.cadri/memory/host/org/proj/team/MEMORY.md"),
+            Some("MEMORY.md".into())
+        );
+        assert_eq!(
+            memory_relative("/Users/a/.cadri/memory/host/org/user-ada/patterns/pay.md"),
+            Some("patterns/pay.md".into())
+        );
+        assert_eq!(memory_relative("/work/src/app.py"), None);
+    }
+
+    #[test]
+    fn read_of_a_memory_file_is_opened() {
+        let blob = line(json!({
+            "role": "assistant",
+            "message": {"content": [{"type": "tool_use", "name": "Read", "input": {
+                "path": "/Users/a/.cadri/memory/h/o/p/team/MEMORY.md"
+            }}]}
+        }));
+        let parsed = parse(&blob, None);
+        assert_eq!(parsed.memory_opened, vec!["MEMORY.md"]);
+        assert_eq!(
+            parsed.tool_calls[0].path.as_deref(),
+            Some("/Users/a/.cadri/memory/h/o/p/team/MEMORY.md")
+        );
+    }
+
+    #[test]
+    fn search_tool_result_lists_shown_files() {
+        let output = "Cadri remembered 1 thing that may help\n\n- payment\n  [team] /Users/a/.cadri/memory/h/o/p/team/patterns/pay.md:3 (2026-11-13, cursor:abc): authorize payment\n";
+        let blob = [
+            line(json!({
+                "role": "assistant",
+                "message": {"content": [{"type": "tool_use", "name": "cadri_search", "input": {"query": "payment"}}]}
+            })),
+            line(json!({
+                "role": "user",
+                "message": {"content": [{"type": "tool_result", "content": output}]}
+            })),
+        ]
+        .join("\n");
+        let parsed = parse(&blob, None);
+        assert_eq!(parsed.memory_shown, vec!["patterns/pay.md"]);
+        assert!(parsed.memory_opened.is_empty());
+    }
+
+    #[test]
+    fn claude_tool_result_also_counts_shown() {
+        let output = "[personal] /Users/a/.cadri/memory/h/o/user-ada/notes.md:1: hello\n";
+        let blob = line(json!({
+            "type": "user",
+            "message": {"role": "user", "content": [{"type": "tool_result", "content": output}]},
+            "timestamp": "2026-10-07T18:44:55.722Z"
+        }));
+        assert_eq!(parse(&blob, None).memory_shown, vec!["notes.md"]);
+    }
+
+    #[test]
+    fn edit_of_memory_counts_as_opened() {
+        let blob = line(json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {
+                "file_path": "/Users/a/.cadri/memory/h/o/p/team/MEMORY.md",
+                "old_string": "a",
+                "new_string": "b"
+            }}]}
+        }));
+        assert_eq!(parse(&blob, None).memory_opened, vec!["MEMORY.md"]);
     }
 }

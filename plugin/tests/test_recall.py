@@ -87,3 +87,12 @@ class MentionTests(unittest.TestCase):
         personal.label = "personal"
         text = recall.render([personal], "payment authorized")
         self.assertIn("[personal]", text)
+
+    def test_quiet_paths_are_skipped(self):
+        found = recall.mentions(
+            [self.book],
+            "Where is payment authorized?",
+            quiet=frozenset({"architecture/checkout-sequence.md"}),
+        )
+        paths = {hit.path for mention in found for hit in mention.shown}
+        self.assertNotIn("architecture/checkout-sequence.md", paths)

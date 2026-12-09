@@ -165,7 +165,7 @@ fn migration_sql(version: i64) -> Vec<String> {
         }
         // Tokens only; a hit's text is rebuilt from `view`. The GIN index follows the fill.
         4 => vec!["ALTER TABLE sessions ADD COLUMN search_document TSVECTOR".into()],
-        5 => schema::create_statements(&schema::PROVISIONED_ORGS, Dialect::Postgres, false),
+        5 => schema::create_statements(&schema::MEMORY_FILE_EVENTS, Dialect::Postgres, false),
         _ => Vec::new(),
     }
 }
@@ -320,12 +320,101 @@ pub(crate) async fn upsert(
     )
     .await
     .map_err(|err| format!("failed to store session: {err}"))?;
+    if let Err(err) = record_memory_events(
+        pool,
+        org_id,
+        &write.thread_id,
+        &write.memory_shown,
+        &write.memory_opened,
+    )
+    .await
+    {
+        eprintln!(
+            "failed to record memory events for {}: {err}",
+            write.thread_id
+        );
+    }
     if inserted {
         crate::telemetry::observe_session(write.bytes as u64);
     }
     load_record(pool, org_id, &write.thread_id)
         .await?
         .ok_or_else(|| "stored session was not readable".to_string())
+}
+
+async fn record_memory_events(
+    pool: &PgPool,
+    org_id: &str,
+    session_id: &str,
+    shown: &[String],
+    opened: &[String],
+) -> Result<(), String> {
+    let delete = schema::render(
+        "DELETE FROM memory_file_events WHERE org_id = ?1 AND session_id = ?2",
+        Dialect::Postgres,
+    );
+    crate::telemetry::time_postgres(
+        "memory_events",
+        sqlx::query(&delete)
+            .bind(org_id)
+            .bind(session_id)
+            .execute(pool),
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+    let mut paths: std::collections::BTreeMap<String, (bool, bool)> =
+        std::collections::BTreeMap::new();
+    for path in shown {
+        if !path.is_empty() {
+            paths.entry(path.clone()).or_default().0 = true;
+        }
+    }
+    for path in opened {
+        if !path.is_empty() {
+            paths.entry(path.clone()).or_default().1 = true;
+        }
+    }
+    let insert = schema::render(
+        "INSERT INTO memory_file_events (org_id, session_id, path, shown, opened)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        Dialect::Postgres,
+    );
+    for (path, (was_shown, was_opened)) in paths {
+        crate::telemetry::time_postgres(
+            "memory_events",
+            sqlx::query(&insert)
+                .bind(org_id)
+                .bind(session_id)
+                .bind(&path)
+                .bind(was_shown as i64)
+                .bind(was_opened as i64)
+                .execute(pool),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn quiet_memory_paths(pool: &PgPool, org_id: &str) -> Result<Vec<String>, String> {
+    let sql = schema::render(
+        "SELECT path FROM memory_file_events
+         WHERE org_id = ?1
+         GROUP BY path
+         HAVING SUM(shown) >= ?2 AND SUM(opened) = 0
+         ORDER BY path",
+        Dialect::Postgres,
+    );
+    let rows = crate::telemetry::time_postgres(
+        "memory_events",
+        sqlx::query_scalar::<_, String>(&sql)
+            .bind(org_id)
+            .bind(db::QUIET_SHOWN_SESSIONS)
+            .fetch_all(pool),
+    )
+    .await
+    .map_err(|err| format!("failed to list quiet memory paths: {err}"))?;
+    Ok(rows)
 }
 
 pub(crate) async fn list(pool: &PgPool, org_id: &str) -> Result<Vec<SessionRecord>, String> {

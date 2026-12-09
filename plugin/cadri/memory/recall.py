@@ -10,9 +10,13 @@ from __future__ import annotations
 
 import json
 import re
+import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from .. import auth
 from ..state import write_text
 from . import provenance
 from .books import Book
@@ -23,7 +27,10 @@ MAX_TERMS = 6
 SNIPPET_CHARS = 160
 COMMON_TERM_MIN_FILES = 3
 COMMON_TERM_FILE_RATIO = 0.20
+QUIET_TTL_SECONDS = 300
+QUIET_TIMEOUT_SECONDS = 3
 WORD = re.compile(r"[a-z0-9]+")
+_quiet_cache: tuple[float, frozenset[str]] | None = None
 STOPWORDS = frozenset(
     """
     a about above after again all also am an and any are as at be because been before being below
@@ -168,12 +175,50 @@ def terms(text: str) -> list[str]:
     return found
 
 
-def mentions(books: list[Book], prompt: str, per_term: int = HITS_PER_TERM, max_terms: int = MAX_TERMS) -> list[Mention]:
+def quiet_paths(base: str | None = None) -> frozenset[str]:
+    """Book-relative paths the server wants prompt recall to skip. Empty when offline."""
+    global _quiet_cache
+    now = time.time()
+    if _quiet_cache is not None and now - _quiet_cache[0] < QUIET_TTL_SECONDS:
+        return _quiet_cache[1]
+    paths: frozenset[str] = frozenset()
+    try:
+        url = (base or auth.server_url()).rstrip("/") + "/api/memories/quiet"
+        request = urllib.request.Request(
+            url,
+            headers={"Accept": "application/json", **auth.auth_headers(base or auth.server_url())},
+            method="GET",
+        )
+        with urllib.request.urlopen(request, timeout=QUIET_TIMEOUT_SECONDS) as response:
+            data = json.loads(response.read() or b"null")
+        if isinstance(data, dict):
+            raw = data.get("paths")
+            if isinstance(raw, list):
+                paths = frozenset(item for item in raw if isinstance(item, str) and item)
+    except (OSError, ValueError, urllib.error.HTTPError):
+        paths = frozenset()
+    _quiet_cache = (now, paths)
+    return paths
+
+
+def clear_quiet_cache() -> None:
+    global _quiet_cache
+    _quiet_cache = None
+
+
+def mentions(
+    books: list[Book],
+    prompt: str,
+    per_term: int = HITS_PER_TERM,
+    max_terms: int = MAX_TERMS,
+    quiet: frozenset[str] = frozenset(),
+) -> list[Mention]:
     """Lines in the books that contain a word from `prompt`.
 
     Scans the files themselves, including past the opening. Words with fewer
     matches come first, and a word with no match is left out. A line is shown
-    under the rarest word that contains it.
+    under the rarest word that contains it. Pass `quiet` from `quiet_paths()` so
+    demoted memories stay greppable but leave the prompt.
     """
     query = terms(prompt)
     if not query or per_term < 1 or max_terms < 1:
@@ -187,6 +232,8 @@ def mentions(books: list[Book], prompt: str, per_term: int = HITS_PER_TERM, max_
         for file in markdown_files(book.path):
             files_seen += 1
             relative = file.relative_to(book.path).as_posix()
+            if relative in quiet:
+                continue
             try:
                 lines = file.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
@@ -258,9 +305,9 @@ def hit_provenance(hits: list[Hit]) -> dict[tuple[str, str, int], provenance.Lin
     return out
 
 
-def render(books: list[Book], prompt: str) -> str:
+def render(books: list[Book], prompt: str, quiet: frozenset[str] = frozenset()) -> str:
     """The search tool's text. Empty when nothing matched, so the caller shows nothing."""
-    found = mentions(books, prompt)
+    found = mentions(books, prompt, quiet=quiet)
     count = matched_files(found)
     if count == 0:
         return ""

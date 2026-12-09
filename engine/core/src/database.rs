@@ -120,6 +120,16 @@ impl Database {
         }
     }
 
+    pub(crate) async fn quiet_memory_paths(&self, org_id: &str) -> Result<Vec<String>, String> {
+        match &self.kind {
+            Kind::Sqlite(connection) => {
+                let connection = lock(connection)?;
+                db::quiet_memory_paths(&connection, org_id).map_err(|err| err.to_string())
+            }
+            Kind::Postgres(pool) => pg::quiet_memory_paths(pool, org_id).await,
+        }
+    }
+
     pub(crate) async fn contributor_counts(&self) -> Result<Vec<i64>, String> {
         match &self.kind {
             Kind::Sqlite(connection) => {
