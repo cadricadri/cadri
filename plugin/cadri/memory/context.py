@@ -134,7 +134,15 @@ def tree(book: Book, per_dir: int) -> str:
         shown = ordered[:cap]
         for relative in shown:
             description = entries[relative].get("description") or ""
-            lines.append(f"  {relative}" + (f" — {description}" if description else ""))
+            updated = entries[relative].get("updated") or ""
+            suffix = ""
+            if description and updated:
+                suffix = f" — {description} ({updated})"
+            elif description:
+                suffix = f" — {description}"
+            elif updated:
+                suffix = f" ({updated})"
+            lines.append(f"  {relative}{suffix}")
         hidden = len(ordered) - len(shown)
         if hidden > 0:
             lines.append(f"  … {hidden} more in {directory or 'the root'}/")

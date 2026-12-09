@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..state import write_text
+from . import provenance
 from .books import Book
 
 MAX_FILES = 2000
@@ -71,10 +72,13 @@ def describe(text: str) -> str:
     return ""
 
 
-def entry_for(file: Path, _relative: str) -> dict:
+def entry_for(file: Path, _relative: str, updated: str | None = None) -> dict:
     stat = file.stat()
     text = file.read_text(encoding="utf-8", errors="replace")
-    return {"mtime": stat.st_mtime, "size": stat.st_size, "description": describe(text)}
+    entry = {"mtime": stat.st_mtime, "size": stat.st_size, "description": describe(text)}
+    if updated:
+        entry["updated"] = updated
+    return entry
 
 
 def index_path(book: Book) -> Path:
@@ -102,6 +106,7 @@ def build(book: Book) -> dict[str, dict]:
         cached = {}
     files: dict[str, dict] = {}
     changed = False
+    stale: list[str] = []
     for file in markdown_files(book.path):
         relative = file.relative_to(book.path).as_posix()
         try:
@@ -109,14 +114,23 @@ def build(book: Book) -> dict[str, dict]:
         except OSError:
             continue
         old = cached.get(relative)
-        if isinstance(old, dict) and old.get("mtime") == stat.st_mtime and old.get("size") == stat.st_size:
+        if (
+            isinstance(old, dict)
+            and old.get("mtime") == stat.st_mtime
+            and old.get("size") == stat.st_size
+            and "updated" in old
+        ):
             files[relative] = old
             continue
         try:
             files[relative] = entry_for(file, relative)
         except OSError:
             continue
+        stale.append(relative)
         changed = True
+    if stale:
+        for relative, day in provenance.file_dates(book, stale).items():
+            files[relative]["updated"] = day
     if changed or set(files) != set(cached):
         try:
             write_text(index_path(book), json.dumps({"files": files}))
@@ -216,19 +230,27 @@ def matched_files(found: list[Mention]) -> int:
     return len({(str(hit.book.path), hit.path) for mention in found for hit in mention.shown})
 
 
+def format_hit(hit: Hit, messages: dict[str, str] | None = None, indent: str = "  ") -> str:
+    """One search line with an optional `(date, source)` from git blame."""
+    text = hit.text if len(hit.text) <= SNIPPET_CHARS else hit.text[:SNIPPET_CHARS].rstrip() + "…"
+    scope = getattr(hit.book, "label", "memory")
+    when = provenance.annotate(provenance.line_info(hit.book, hit.path, hit.line, messages))
+    mark = f" {when}" if when else ""
+    return f"{indent}[{scope}] {hit.book.path / hit.path}:{hit.line}{mark}: {text}"
+
+
 def render(books: list[Book], prompt: str) -> str:
     """The search tool's text. Empty when nothing matched, so the caller shows nothing."""
     found = mentions(books, prompt)
     count = matched_files(found)
     if count == 0:
         return ""
+    messages: dict[str, str] = {}
     lines = [status_line(count), ""]
     for mention in found:
         lines.append(f"- {mention.term}")
         for hit in mention.shown:
-            text = hit.text if len(hit.text) <= SNIPPET_CHARS else hit.text[:SNIPPET_CHARS].rstrip() + "…"
-            scope = getattr(hit.book, "label", "memory")
-            lines.append(f"  [{scope}] {hit.book.path / hit.path}:{hit.line}: {text}")
+            lines.append(format_hit(hit, messages))
         extra = mention.total - len(mention.shown)
         if extra:
             lines.append(f"  … {extra} more for {mention.term}")
