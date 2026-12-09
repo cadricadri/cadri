@@ -90,8 +90,7 @@ function buildChart(
           return { key, label: info.label, color: info.color };
         })
       : (["team", "personal"] as MemoryBook[]).filter((book) => seriesKeys.includes(book)).map((book) => BOOK_SERIES[book]);
-  const total = days.reduce((sum, day) => sum + day.total, 0);
-  return { days, series, total, max: niceMax(Math.max(0, ...days.map((day) => day.total))) };
+  return { days, series, max: niceMax(Math.max(0, ...days.map((day) => day.total))) };
 }
 
 function CalendarIcon() {
@@ -208,11 +207,6 @@ export function ActivityChart({
       <div className="activity-head">
         <div>
           <h2>Activity</h2>
-          <p className="activity-sub">
-            {mode === "sessions"
-              ? `${chart.total} ${chart.total === 1 ? noun : plural} per day, by agent harness`
-              : `${chart.total} memory ${chart.total === 1 ? "commit" : "commits"} per day, team and personal books`}
-          </p>
         </div>
         <div className="memory-switch" role="group" aria-label="Chart">
           <button type="button" aria-pressed={mode === "sessions"} onClick={() => setMode("sessions")}>

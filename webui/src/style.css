@@ -2172,12 +2172,6 @@ a.author-mark:hover span {
   font-weight: 700;
 }
 
-.activity-sub {
-  margin: 2px 0 0;
-  color: var(--mute);
-  font-size: 13px;
-}
-
 .activity-svg {
   display: block;
   width: 100%;
