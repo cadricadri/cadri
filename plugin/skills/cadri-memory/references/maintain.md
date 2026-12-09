@@ -144,8 +144,10 @@ The server rejects a push that breaks these limits. Root `MEMORY.md` is at most 
 
 ## How to write it
 
-- Write principles with the reason that makes them generalize, in the imperative: "Verify claims against the running system, because the team trusts evidence over plausibility." Not three narrow rules.
-- When several lines share a cause, replace them with the one principle that explains them and delete what it absorbs.
+- Write the narrowest true statement and name its scope (this repo, this feature, this harness). Prefer one concrete rule over a vague principle.
+- If the scope is only this task, do not store it. The transcript already holds what happened once.
+- Generalize only after the same lesson shows up in two or more separate sessions. Until then, keep the scoped statement. When several lines share a cause across sessions, replace them with the one principle that explains them and delete what it absorbs.
+- Write rules in the imperative with the reason: "Verify claims against the running system, because the team trusts evidence over plausibility."
 - When a principle keeps being misapplied, attach one short contrastive example (bad, then good) instead of adding another rule.
 - Write the lesson, not the session: no dates, no one's name, no quotes, and no play-by-play. An incident file names the failure pattern and the rule that prevents it. Fold new evidence into the existing text. Git keeps the history. Names, dates, and sources belong in the commit, as described in How to write the commit.
 - When two statements cannot both be true, keep the one that replaces the other and delete the old one. Facts that can both be true can both stay.

@@ -24,7 +24,7 @@ from typing import Callable, TypeVar
 
 from .. import auth, canvases, capture, health, plans, projects, state, update
 from ..memory import books as bk
-from ..memory import context, digests, edits, push, recall, repair, sync
+from ..memory import context, digests, discovery, edits, push, recall, repair, sync
 from . import events as ev
 from .adapters.base import Adapter
 from .events import HookInput, HookOutput
@@ -378,6 +378,7 @@ def stop(inp: HookInput, adapter: Adapter) -> Result:
             fresh_canvases, seen_canvases = canvases.select_new(
                 found_canvases, list(data.get("seen_canvas_hashes") or [])
             )
+            found_discovery = optional("find a discovery", lambda: discovery.find(transcript), None)
             digests.save(
                 inp.harness,
                 inp.session_id,
@@ -387,6 +388,7 @@ def stop(inp: HookInput, adapter: Adapter) -> Result:
                 sorted(set(memory_edits)),
                 fresh,
                 fresh_canvases,
+                found_discovery,
             )
             current.update(
                 digest_turn=started,
@@ -413,6 +415,8 @@ def stop_failure_jobs(inp: HookInput, adapter: Adapter) -> list[Job]:
 
 
 def pre_compact(inp: HookInput, adapter: Adapter) -> Result:
+    if inp.session_id and not is_subagent(inp):
+        digests.request_flush(inp.session_id)
     return Result(background=[upload_job(inp, adapter)])
 
 

@@ -277,14 +277,35 @@ class ClaudeTests(HookTestCase):
         self.assertIn("launch the `cadri:cadri-memory-keeper` subagent", context)
         self.assertIn("we deploy on Thursdays now", Path(context.split("Reflect on ", 1)[1].split(" for session", 1)[0]).read_text())
 
-    def test_a_spoken_preference_wakes_the_keeper_without_an_edit(self):
+    def test_a_spoken_preference_waits_until_a_few_turns_pile_up(self):
+        # One weaker signal alone is not enough; three ready decision turns wake it.
         self.start()
-        self.hook("claude", "prompt", {"session_id": "c1", "prompt": "Leave finished tasks on the page."})
-        self.hook("claude", "stop", {"session_id": "c1", "last_assistant_message": "I will."})
+        for index in range(digests.BATCH_WEAK):
+            session = "c1"
+            self.hook(
+                "claude",
+                "prompt",
+                {"session_id": session, "prompt": f"From now on, leave finished tasks on the page ({index})."},
+            )
+            self.hook("claude", "stop", {"session_id": session, "last_assistant_message": "I will."})
+            data = self.json_hook("claude", "prompt", {"session_id": session, "prompt": "Thanks."})
+            context = (data.get("hookSpecificOutput") or {}).get("additionalContext") or ""
+            if index + 1 < digests.BATCH_WEAK:
+                self.assertNotIn("cadri-memory-keeper", context, f"turn {index}")
+                self.assertEqual(len(digests.pending()), index + 1)
+            else:
+                self.assertIn("launch the `cadri:cadri-memory-keeper` subagent", context)
+                self.assertIn("From now on, leave finished tasks on the page", Path(context.split("Reflect on ", 1)[1].split(" for session", 1)[0]).read_text())
+
+    def test_an_edit_alone_does_not_wake_the_keeper(self):
+        self.start()
+        self.hook("claude", "prompt", {"session_id": "c1", "prompt": "Fix the typo."})
+        self.hook("claude", "edit", {"session_id": "c1", "tool_name": "Write", "tool_input": {"file_path": str(self.tmp / "app.py")}})
+        self.hook("claude", "stop", {"session_id": "c1", "last_assistant_message": "Done."})
         data = self.json_hook("claude", "prompt", {"session_id": "c1", "prompt": "Thanks."})
-        context = data["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("launch the `cadri:cadri-memory-keeper` subagent", context)
-        self.assertIn("Leave finished tasks on the page.", Path(context.split("Reflect on ", 1)[1].split(" for session", 1)[0]).read_text())
+        context = (data.get("hookSpecificOutput") or {}).get("additionalContext") or ""
+        self.assertNotIn("cadri-memory-keeper", context)
+        self.assertEqual(digests.pending(), [])
 
     def test_remember_language_is_only_a_main_agent_hint(self):
         self.assertEqual(digests.signals('"Remember this: we use vitest."'), {"remember"})
