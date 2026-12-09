@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -97,6 +98,114 @@ class ProvenanceTests(unittest.TestCase):
         self.assertIn("[team] ", text)
         self.assertIn("notes.md:1:", text)
         self.assertNotIn("notes.md:1 (", text)
+
+
+# Session-start and search sit on the prompt path. These sizes match a working team
+# book; the budgets are "the user should not notice." Run with:
+#   CADRI_BENCH=1 python -m unittest tests.test_provenance.ProvenanceBench -v
+FILES = 80
+HITS = 9
+# Budgets leave headroom over a quiet local run (about 15 ms cold build, 60 ms
+# for nine blames). Fail when something on the prompt path gets several times slower.
+BUILD_COLD_MS = 100
+BUILD_WARM_MS = 20
+FILE_DATES_MS = 50
+RENDER_MS = 100
+LINE_INFO_MS = 30
+
+
+@unittest.skipUnless(os.environ.get("CADRI_BENCH"), "set CADRI_BENCH=1 to run")
+class ProvenanceBench(unittest.TestCase):
+    """Times provenance on the session-start and search hot paths."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name) / "team"
+        cls.root.mkdir()
+        run(cls.root, "init", "--quiet", "-b", "main")
+        paths: list[str] = []
+        for index in range(FILES):
+            relative = f"components/svc-{index // 10}/gotchas-{index}.md"
+            write(
+                cls.root,
+                relative,
+                "---\ndescription: Gotchas for this service.\n---\n"
+                f"Unique token token{index} lives here so search can find this file.\n"
+                "Deploys need a freeze notice before the cut.\n",
+            )
+            paths.append(relative)
+        run(cls.root, "add", "-A")
+        run(
+            cls.root,
+            "commit",
+            "--quiet",
+            "-m",
+            "Seed gotchas\n\nSources: cursor:bench1\n\nCadri-Session-Id: bench-session\n",
+            env={
+                "GIT_AUTHOR_DATE": "2026-11-13T12:00:00",
+                "GIT_COMMITTER_DATE": "2026-11-13T12:00:00",
+            },
+        )
+        cls.book = Book(cls.root)
+        cls.paths = paths
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _ms(self, started: float) -> float:
+        return (time.perf_counter() - started) * 1000
+
+    def test_file_dates_for_a_full_book(self):
+        # Warm the OS cache once, then time the call the index uses.
+        provenance.file_dates(self.book, self.paths)
+        started = time.perf_counter()
+        found = provenance.file_dates(self.book, self.paths)
+        ms = self._ms(started)
+        print(f"\nfile_dates ({FILES} files): {ms:.1f} ms")
+        self.assertEqual(len(found), FILES)
+        self.assertLess(ms, FILE_DATES_MS, f"file_dates took {ms:.1f} ms")
+
+    def test_index_build_cold_and_warm(self):
+        sibling = self.book.sibling(".index.json")
+        sibling.unlink(missing_ok=True)
+        started = time.perf_counter()
+        cold = recall.build(self.book)
+        cold_ms = self._ms(started)
+        print(f"\nrecall.build cold ({FILES} files): {cold_ms:.1f} ms")
+        self.assertEqual(len(cold), FILES)
+        self.assertTrue(all(entry.get("updated") for entry in cold.values()))
+        self.assertLess(cold_ms, BUILD_COLD_MS, f"cold build took {cold_ms:.1f} ms")
+
+        started = time.perf_counter()
+        warm = recall.build(self.book)
+        warm_ms = self._ms(started)
+        print(f"recall.build warm ({FILES} files): {warm_ms:.1f} ms")
+        self.assertEqual(len(warm), FILES)
+        self.assertLess(warm_ms, BUILD_WARM_MS, f"warm build took {warm_ms:.1f} ms")
+
+    def test_search_render_blames_a_handful_of_hits(self):
+        # Prompt words that each hit a different file, the way a real search spreads.
+        prompt = " ".join(f"token{index}" for index in range(HITS))
+        # Warm git once.
+        recall.render([self.book], prompt)
+        started = time.perf_counter()
+        text = recall.render([self.book], prompt)
+        ms = self._ms(started)
+        print(f"\nrecall.render ({HITS} blamed hits): {ms:.1f} ms")
+        self.assertGreaterEqual(text.count("cursor:bench1"), 1)
+        self.assertLess(ms, RENDER_MS, f"render took {ms:.1f} ms")
+
+    def test_one_line_blame(self):
+        relative = self.paths[0]
+        provenance.line_info(self.book, relative, 4)
+        started = time.perf_counter()
+        info = provenance.line_info(self.book, relative, 4)
+        ms = self._ms(started)
+        print(f"\nline_info (1 line): {ms:.1f} ms")
+        self.assertIsNotNone(info)
+        self.assertLess(ms, LINE_INFO_MS, f"line_info took {ms:.1f} ms")
 
 
 if __name__ == "__main__":

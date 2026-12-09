@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Time git blame / file-date helpers on the session-start and search hot paths.
+set -eu
+set -o pipefail
+
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+cd "$root/plugin"
+mkdir -p ../engine/target/memory-bench
+
+{
+  echo "commit $(git -C "$root" rev-parse HEAD)"
+  CADRI_BENCH=1 PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_provenance.py' -v
+} 2>&1 | tee ../engine/target/memory-bench/provenance.txt
