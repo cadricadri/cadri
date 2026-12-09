@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::stripe::StripeConfig;
 use axum::http::{HeaderMap, StatusCode};
@@ -19,6 +19,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sqlx::{Acquire, Row};
 
 pub const SESSION_COOKIE: &str = "cadri_session";
 const DEFAULT_API_BASE: &str = "https://api.workos.com";
@@ -27,8 +28,8 @@ const PROFILE_TTL: Duration = Duration::from_secs(300);
 // Concurrent requests carrying the same expired cookie must not each spend the single-use
 // refresh token.
 const REFRESH_REUSE: Duration = Duration::from_secs(60);
-/// A cookie with no org and no membership stays forbidden. Remember that briefly so a
-/// tab polling /api/sessions does not call WorkOS on every request.
+/// How long a resolved organization id is reused for a token that still omits `org_id`.
+/// Keeps a polling tab from listing memberships on every request.
 const NAKED_TTL: Duration = Duration::from_secs(60);
 const SESSION_MAX_AGE_DAYS: i64 = 30;
 
@@ -147,12 +148,6 @@ pub(crate) fn workos_object_id(id: &str) -> Option<&str> {
     }
 }
 
-enum Membership {
-    None,
-    One(String),
-    Many,
-}
-
 #[derive(Deserialize)]
 struct WorkOsOrganization {
     id: String,
@@ -160,9 +155,16 @@ struct WorkOsOrganization {
 
 #[derive(Deserialize)]
 struct WorkOsMembership {
+    #[serde(default)]
+    id: String,
     organization_id: String,
     #[serde(default)]
     status: String,
+}
+
+struct ActiveMembership {
+    id: String,
+    org_id: String,
 }
 
 #[derive(Deserialize)]
@@ -285,6 +287,9 @@ pub struct WorkOs {
     profiles: Mutex<HashMap<String, (Instant, Option<String>)>>,
     /// user id → when we last saw a session with no organization and no membership.
     naked: Mutex<HashMap<String, Instant>>,
+    /// One provision at a time inside this process. Postgres also takes an advisory lock
+    /// so two pods cannot both create a team for the same user.
+    provision: tokio::sync::Mutex<()>,
 }
 
 impl WorkOs {
@@ -313,6 +318,7 @@ impl WorkOs {
             refreshes: Default::default(),
             profiles: Default::default(),
             naked: Default::default(),
+            provision: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -394,9 +400,11 @@ impl WorkOs {
         .await
     }
 
-    /// Device / AuthKit tokens often omit `org_id` even when the user already has a team.
-    /// Bind the sole membership onto the token so CLI and cookie sessions can call the API.
-    /// No membership → leave the naked token (web shows Name your team). Several → reject.
+    /// Device / AuthKit tokens often omit `org_id`. Every session Cadri hands back carries one.
+    ///
+    /// An existing sole membership is refreshed onto the token. A person with none gets an
+    /// organization named from their email, with them as admin, before the token is returned.
+    /// Several memberships are rejected: there is no organization switcher.
     pub(crate) async fn bind_sole_organization(
         &self,
         session: Session,
@@ -408,20 +416,95 @@ impl WorkOs {
         if nonempty(&claims.org_id).is_some() {
             return Ok(session);
         }
-        let org_id = match self.memberships(&claims.sub).await.map_err(workos_call)? {
-            Membership::None => return Ok(session),
-            Membership::One(org_id) => org_id,
-            Membership::Many => {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "multiple_organizations",
-                ))
-            }
-        };
+        let org_id = self.resolve_org(&claims.sub, None).await?;
         self.ensure_account(&org_id, &claims.sub).await?;
-        self.refresh_into(&session.refresh_token, &org_id)
+        let fresh = self
+            .refresh_into_shared(&session.refresh_token, &org_id)
+            .await?;
+        let rebound = self
+            .verify(&fresh.access_token, false)
             .await
-            .map_err(workos_call)
+            .map_err(token_error)?;
+        if nonempty(&rebound.org_id).is_none() {
+            return Err(workos_unavailable());
+        }
+        Ok(fresh)
+    }
+
+    /// The caller's one organization. Creates it when they have none and no pending invite.
+    /// `preferred_name` is the name from the team form; sign-in passes none and uses the email.
+    async fn resolve_org(
+        &self,
+        user_id: &str,
+        preferred_name: Option<&str>,
+    ) -> Result<String, ApiError> {
+        let _guard = self.provision.lock().await;
+        if let Some(pool) = self.signups.get().and_then(|db| db.pg_pool().cloned()) {
+            let mut connection = pool.acquire().await.map_err(|err| {
+                cadri_core::log_during_request(format!("provision lock failed: {err}"));
+                workos_unavailable()
+            })?;
+            let mut transaction = connection.begin().await.map_err(|err| {
+                cadri_core::log_during_request(format!("provision lock failed: {err}"));
+                workos_unavailable()
+            })?;
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(advisory_key(user_id))
+                .execute(&mut *transaction)
+                .await
+                .map_err(|err| {
+                    cadri_core::log_during_request(format!("provision lock failed: {err}"));
+                    workos_unavailable()
+                })?;
+            let result = self.resolve_org_locked(user_id, preferred_name).await;
+            let _ = transaction.commit().await;
+            return result;
+        }
+        self.resolve_org_locked(user_id, preferred_name).await
+    }
+
+    async fn resolve_org_locked(
+        &self,
+        user_id: &str,
+        preferred_name: Option<&str>,
+    ) -> Result<String, ApiError> {
+        let (rows, more) = self.list_active(user_id).await.map_err(workos_call)?;
+        if more {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "multiple_organizations",
+            ));
+        }
+        if rows.len() > 1 {
+            if let Some(org_id) = self.collapse_memberships(user_id, &rows).await? {
+                return Ok(org_id);
+            }
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "multiple_organizations",
+            ));
+        }
+        if let Some(row) = rows.first() {
+            return Ok(row.org_id.clone());
+        }
+        if self
+            .has_pending_invitation(user_id)
+            .await
+            .map_err(workos_call)?
+        {
+            return Err(ApiError::new(StatusCode::CONFLICT, "pending_invitation"));
+        }
+        let org = self.create_team(user_id, preferred_name).await?;
+        self.record_provisioned(&org.id, user_id).await;
+        Ok(org.id)
+    }
+
+    /// Email local-part, or "My team" when WorkOS has no usable email.
+    async fn default_team_name(&self, user_id: &str) -> String {
+        let email = self
+            .profile_field(format!("/user_management/users/{user_id}"), "email")
+            .await;
+        team_name_from_email(email.as_deref())
     }
 
     pub(crate) async fn device_start(&self) -> Result<DeviceAuthorization, WorkOsError> {
@@ -565,22 +648,39 @@ impl WorkOs {
         if let Some((_, session)) = recent.get(refresh_token) {
             return Ok(session.clone());
         }
-        let session = self.refresh(refresh_token).await.map_err(|err| match err {
-            WorkOsError::Api(_) => ApiError::unauthorized(),
-            WorkOsError::Unavailable => workos_unavailable(),
-        })?;
+        let session = self.refresh(refresh_token).await.map_err(refresh_error)?;
         recent.insert(refresh_token.to_string(), (Instant::now(), session.clone()));
         Ok(session)
     }
 
-    /// Gives the signed-in user one organization and a session token that carries it.
+    /// Same reuse window as `refresh_session`, keyed with the organization so two tabs
+    /// provisioning one expired cookie share one single-use refresh.
+    async fn refresh_into_shared(
+        &self,
+        refresh_token: &str,
+        organization_id: &str,
+    ) -> Result<Session, ApiError> {
+        let key = format!("{refresh_token}\n{organization_id}");
+        let mut recent = self.refreshes.lock().await;
+        recent.retain(|_, (at, _)| at.elapsed() < REFRESH_REUSE);
+        if let Some((_, session)) = recent.get(&key) {
+            return Ok(session.clone());
+        }
+        let session = self
+            .refresh_into(refresh_token, organization_id)
+            .await
+            .map_err(refresh_error)?;
+        recent.insert(key, (Instant::now(), session.clone()));
+        Ok(session)
+    }
+
+    /// Names the signed-in user's organization and returns a session token that carries it.
     ///
-    /// AuthKit can register a user who was not invited. That access token has no `org_id`, and
-    /// Cadri stores every session under the organization on the token. This creates the
-    /// organization they name and adds them as its admin. An email invitation joins an existing
-    /// organization during signup, so the invitee never reaches here. A token that already names
-    /// an organization is not given a second one. Someone with several memberships is rejected:
-    /// there is no organization switcher.
+    /// Sign-in already provisions an organization when the person has none, so a normal
+    /// submit renames that team. A token that still has no `org_id` creates the named
+    /// organization, or selects the sole membership instead of creating a second one.
+    /// An invitation joins an existing organization during signup. Several memberships
+    /// are rejected: there is no organization switcher.
     pub(crate) async fn establish_team(
         &self,
         headers: &HeaderMap,
@@ -594,43 +694,30 @@ impl WorkOs {
         if let Some(org_id) = nonempty(&claims.org_id) {
             match self.verify(&session.access_token, true).await {
                 Ok(_) => {
-                    return Err(ApiError::new(
-                        StatusCode::CONFLICT,
-                        "already_in_organization",
-                    ))
-                }
-                Err(TokenError::Expired) => {
-                    self.ensure_account(org_id, &claims.sub).await?;
-                    let fresh = self
-                        .refresh_into(&session.refresh_token, org_id)
+                    self.rename_organization(org_id, name)
                         .await
                         .map_err(workos_call)?;
+                    self.ensure_account(org_id, &claims.sub).await?;
+                    return self.ready(session).await;
+                }
+                Err(TokenError::Expired) => {
+                    self.rename_organization(org_id, name)
+                        .await
+                        .map_err(workos_call)?;
+                    self.ensure_account(org_id, &claims.sub).await?;
+                    let fresh = self
+                        .refresh_into_shared(&session.refresh_token, org_id)
+                        .await?;
                     return self.ready(fresh).await;
                 }
                 Err(err) => return Err(token_error(err)),
             }
         }
-        let org_id = match self.memberships(&claims.sub).await.map_err(workos_call)? {
-            Membership::None => {
-                let org = self.create_organization(name).await.map_err(workos_call)?;
-                self.create_admin(&claims.sub, &org.id)
-                    .await
-                    .map_err(workos_call)?;
-                org.id
-            }
-            Membership::One(org_id) => org_id,
-            Membership::Many => {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "multiple_organizations",
-                ))
-            }
-        };
+        let org_id = self.resolve_org(&claims.sub, Some(name)).await?;
         self.ensure_account(&org_id, &claims.sub).await?;
         let fresh = self
-            .refresh_into(&session.refresh_token, &org_id)
-            .await
-            .map_err(workos_call)?;
+            .refresh_into_shared(&session.refresh_token, &org_id)
+            .await?;
         self.ready(fresh).await
     }
 
@@ -670,7 +757,10 @@ impl WorkOs {
         Ok((identity, session))
     }
 
-    async fn memberships(&self, user_id: &str) -> Result<Membership, WorkOsError> {
+    async fn list_active(
+        &self,
+        user_id: &str,
+    ) -> Result<(Vec<ActiveMembership>, bool), WorkOsError> {
         let url = reqwest::Url::parse_with_params(
             &self.url("/user_management/organization_memberships"),
             [("user_id", user_id), ("limit", "10")],
@@ -684,23 +774,22 @@ impl WorkOs {
             .await
             .map_err(|err| unavailable("organization memberships", err))?;
         let page: MembershipPage = parse_response(response, "organization memberships").await?;
-        let mut orgs: Vec<String> = page
-            .data
-            .into_iter()
-            .filter(|membership| membership.status == "active")
-            .map(|membership| membership.organization_id)
-            .collect();
-        orgs.sort();
-        orgs.dedup();
         let more = page
             .list_metadata
             .after
             .is_some_and(|cursor| !cursor.is_empty());
-        Ok(match (orgs.len(), more) {
-            (0, false) => Membership::None,
-            (1, false) => Membership::One(orgs.remove(0)),
-            _ => Membership::Many,
-        })
+        let mut rows: Vec<ActiveMembership> = page
+            .data
+            .into_iter()
+            .filter(|membership| membership.status == "active")
+            .map(|membership| ActiveMembership {
+                id: membership.id,
+                org_id: membership.organization_id,
+            })
+            .collect();
+        rows.sort_by(|left, right| left.org_id.cmp(&right.org_id));
+        rows.dedup_by(|left, right| left.org_id == right.org_id);
+        Ok((rows, more))
     }
 
     pub(crate) async fn set_stripe_customer(
@@ -776,6 +865,24 @@ impl WorkOs {
         parse_response(response, "create organization").await
     }
 
+    async fn rename_organization(
+        &self,
+        organization_id: &str,
+        name: &str,
+    ) -> Result<(), WorkOsError> {
+        let response = self
+            .http
+            .put(self.url(&format!("/organizations/{organization_id}")))
+            .bearer_auth(&self.config.api_key)
+            .json(&json!({ "name": name }))
+            .send()
+            .await
+            .map_err(|err| unavailable("rename organization", err))?;
+        let _: Value = parse_response(response, "rename organization").await?;
+        self.forget_profile(&format!("/organizations/{organization_id}"));
+        Ok(())
+    }
+
     async fn create_admin(&self, user_id: &str, organization_id: &str) -> Result<(), WorkOsError> {
         let response = self
             .http
@@ -791,6 +898,264 @@ impl WorkOs {
             .map_err(|err| unavailable("create organization membership", err))?;
         let _: Value = parse_response(response, "create organization membership").await?;
         Ok(())
+    }
+
+    async fn delete_organization(&self, organization_id: &str) -> Result<(), WorkOsError> {
+        let response = self
+            .http
+            .delete(self.url(&format!("/organizations/{organization_id}")))
+            .bearer_auth(&self.config.api_key)
+            .send()
+            .await
+            .map_err(|err| unavailable("delete organization", err))?;
+        if response.status() == StatusCode::NO_CONTENT {
+            return Ok(());
+        }
+        let _: Value = parse_response(response, "delete organization").await?;
+        Ok(())
+    }
+
+    /// Creates the team and the admin membership. A rejected name tries the next candidate.
+    /// If the admin membership fails, the organization is deleted so a retry does not pile up empties.
+    async fn create_team(
+        &self,
+        user_id: &str,
+        preferred_name: Option<&str>,
+    ) -> Result<WorkOsOrganization, ApiError> {
+        let email_name = self.default_team_name(user_id).await;
+        let mut last_error = WorkOsError::Unavailable;
+        for name in name_candidates(preferred_name, &email_name, user_id) {
+            match self.create_organization(&name).await {
+                Ok(org) => {
+                    if let Err(err) = self.create_admin(user_id, &org.id).await {
+                        let _ = self.delete_organization(&org.id).await;
+                        return Err(workos_call(err));
+                    }
+                    return Ok(org);
+                }
+                Err(WorkOsError::Unavailable) => return Err(workos_unavailable()),
+                Err(err) => last_error = err,
+            }
+        }
+        Err(workos_call(last_error))
+    }
+
+    async fn has_pending_invitation(&self, user_id: &str) -> Result<bool, WorkOsError> {
+        let Some(email) = self
+            .profile_field(format!("/user_management/users/{user_id}"), "email")
+            .await
+        else {
+            return Ok(false);
+        };
+        let email = email.trim();
+        if email.is_empty() {
+            return Ok(false);
+        }
+        let url = reqwest::Url::parse_with_params(
+            &self.url("/user_management/invitations"),
+            [("email", email), ("limit", "10")],
+        )
+        .expect("WorkOS API base is a valid URL");
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(&self.config.api_key)
+            .send()
+            .await
+            .map_err(|err| unavailable("invitations", err))?;
+        let page: Page<Invitation> = parse_response(response, "invitations").await?;
+        Ok(page.data.iter().any(|invitation| {
+            invitation.state == "pending" && invitation.email.eq_ignore_ascii_case(email)
+        }))
+    }
+
+    /// Drops empty auto-created teams when the user also belongs to a real one, or when two
+    /// pods created two empty teams. Returns the one organization left, if exactly one remains.
+    async fn collapse_memberships(
+        &self,
+        user_id: &str,
+        rows: &[ActiveMembership],
+    ) -> Result<Option<String>, ApiError> {
+        let known = self.provisioned_for_user(user_id).await;
+        let known_ids: HashSet<&str> = known.iter().map(|(id, _)| id.as_str()).collect();
+        let external: Vec<&ActiveMembership> = rows
+            .iter()
+            .filter(|row| !known_ids.contains(row.org_id.as_str()))
+            .collect();
+        let auto: Vec<&ActiveMembership> = rows
+            .iter()
+            .filter(|row| known_ids.contains(row.org_id.as_str()))
+            .collect();
+        let mut drop_ids = Vec::new();
+        if external.len() == 1 {
+            for row in &auto {
+                if self.disposable(&row.org_id).await {
+                    drop_ids.push(row.org_id.clone());
+                }
+            }
+        } else if external.is_empty() && auto.len() > 1 {
+            let mut ranked: Vec<(&str, i64)> = auto
+                .iter()
+                .map(|row| {
+                    let created = known
+                        .iter()
+                        .find(|(id, _)| id == &row.org_id)
+                        .map(|(_, at)| *at)
+                        .unwrap_or(0);
+                    (row.org_id.as_str(), created)
+                })
+                .collect();
+            ranked.sort_by_key(|(_, created)| *created);
+            let keep = ranked.last().map(|(id, _)| *id);
+            for (id, _) in &ranked {
+                if Some(*id) != keep && self.disposable(id).await {
+                    drop_ids.push((*id).to_string());
+                }
+            }
+        }
+        if drop_ids.is_empty() {
+            return Ok(None);
+        }
+        for org_id in &drop_ids {
+            self.abandon_org(org_id, rows).await;
+        }
+        let (rows, more) = self.list_active(user_id).await.map_err(workos_call)?;
+        if more || rows.len() != 1 {
+            return Ok(None);
+        }
+        Ok(Some(rows.into_iter().next().expect("len is 1").org_id))
+    }
+
+    async fn disposable(&self, org_id: &str) -> bool {
+        let Ok(count) = self.active_member_count(org_id).await else {
+            return false;
+        };
+        count == 1 && !self.org_has_sessions(org_id).await
+    }
+
+    async fn org_has_sessions(&self, org_id: &str) -> bool {
+        let Some(db) = self.signups.get() else {
+            return true;
+        };
+        if let Some(sqlite) = db.sqlite_connection() {
+            let connection = sqlite
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            return connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE org_id = ?1",
+                    [org_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|count| count > 0)
+                .unwrap_or(true);
+        }
+        let Some(pool) = db.pg_pool() else {
+            return true;
+        };
+        sqlx::query("SELECT COUNT(*) FROM sessions WHERE org_id = $1")
+            .bind(org_id)
+            .fetch_one(pool)
+            .await
+            .map(|row| row.try_get::<i64, _>(0).unwrap_or(1) > 0)
+            .unwrap_or(true)
+    }
+
+    async fn abandon_org(&self, org_id: &str, rows: &[ActiveMembership]) {
+        if let Some(row) = rows.iter().find(|row| row.org_id == org_id) {
+            if !row.id.is_empty() {
+                let _ = self.delete_membership(&row.id).await;
+            }
+        }
+        let _ = self.delete_organization(org_id).await;
+        self.forget_provisioned(org_id).await;
+    }
+
+    async fn record_provisioned(&self, org_id: &str, user_id: &str) {
+        let Some(db) = self.signups.get() else {
+            return;
+        };
+        let created = unix_now();
+        if let Some(sqlite) = db.sqlite_connection() {
+            let connection = sqlite
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = connection.execute(
+                "INSERT OR IGNORE INTO provisioned_orgs (org_id, user_id, created_at) VALUES (?1, ?2, ?3)",
+                (org_id, user_id, created),
+            );
+            return;
+        }
+        let Some(pool) = db.pg_pool() else {
+            return;
+        };
+        let _ = sqlx::query(
+            "INSERT INTO provisioned_orgs (org_id, user_id, created_at) VALUES ($1, $2, $3) ON CONFLICT (org_id) DO NOTHING",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .bind(created)
+        .execute(pool)
+        .await;
+    }
+
+    async fn provisioned_for_user(&self, user_id: &str) -> Vec<(String, i64)> {
+        let Some(db) = self.signups.get() else {
+            return Vec::new();
+        };
+        if let Some(sqlite) = db.sqlite_connection() {
+            let connection = sqlite
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut statement = match connection
+                .prepare("SELECT org_id, created_at FROM provisioned_orgs WHERE user_id = ?1")
+            {
+                Ok(statement) => statement,
+                Err(_) => return Vec::new(),
+            };
+            let rows = statement.query_map([user_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            });
+            return match rows {
+                Ok(mapped) => mapped.filter_map(Result::ok).collect(),
+                Err(_) => Vec::new(),
+            };
+        }
+        let Some(pool) = db.pg_pool() else {
+            return Vec::new();
+        };
+        sqlx::query("SELECT org_id, created_at FROM provisioned_orgs WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|row| {
+                let id = row.try_get::<String, _>(0).ok()?;
+                let created = row.try_get::<i64, _>(1).ok()?;
+                Some((id, created))
+            })
+            .collect()
+    }
+
+    async fn forget_provisioned(&self, org_id: &str) {
+        let Some(db) = self.signups.get() else {
+            return;
+        };
+        if let Some(sqlite) = db.sqlite_connection() {
+            let connection = sqlite
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = connection.execute("DELETE FROM provisioned_orgs WHERE org_id = ?1", [org_id]);
+            return;
+        }
+        let Some(pool) = db.pg_pool() else {
+            return;
+        };
+        let _ = sqlx::query("DELETE FROM provisioned_orgs WHERE org_id = $1")
+            .bind(org_id)
+            .execute(pool)
+            .await;
     }
 
     async fn send_invitation(
@@ -1055,7 +1420,14 @@ impl WorkOs {
         headers: &HeaderMap,
     ) -> Result<(Authenticated, Claims), ApiError> {
         if let Some(token) = bearer_token(headers) {
-            let claims = self.verify(token, true).await.map_err(token_error)?;
+            let mut claims = self.verify(token, true).await.map_err(token_error)?;
+            // The plugin stored this access token. It has no refresh token on the request,
+            // so the organization is resolved for this call. The next refresh rewrites the JWT.
+            if nonempty(&claims.org_id).is_none() {
+                let org_id = self.resolve_org(&claims.sub, None).await?;
+                self.ensure_account(&org_id, &claims.sub).await?;
+                claims.org_id = Some(org_id);
+            }
             let identity = self.identity(claims.clone()).await?;
             return Ok((identity.into(), claims));
         }
@@ -1077,8 +1449,8 @@ impl WorkOs {
         }
     }
 
-    /// WorkOS access tokens often omit `org_id` after login. A person who already has one
-    /// team should land in it; someone with none stays on Name your team.
+    /// WorkOS access tokens often omit `org_id` after login. Bind the sole team, creating
+    /// one when the person has no membership, and persist that cookie.
     async fn authenticate_claims(
         &self,
         session: Session,
@@ -1091,6 +1463,9 @@ impl WorkOs {
         if nonempty(&claims.org_id).is_none() && !self.naked_cached(&claims.sub) {
             let bound = match self.bind_sole_organization(session.clone()).await {
                 Ok(bound) => bound,
+                // A spent refresh token must not be written back over the cookie the other
+                // tab just saved.
+                Err(err) if err.status == StatusCode::UNAUTHORIZED => return Err(err),
                 Err(err) => {
                     return Err(self.cookie_on(err, &session, cookie_required));
                 }
@@ -1153,6 +1528,10 @@ impl WorkOs {
     fn forget_naked(&self, user_id: &str) {
         lock(&self.naked).remove(user_id);
     }
+
+    fn forget_profile(&self, path: &str) {
+        lock(&self.profiles).remove(path);
+    }
 }
 
 impl WorkOs {
@@ -1172,6 +1551,13 @@ impl WorkOs {
                 cadri_core::schema::check_sqlite(&connection, &cadri_core::schema::SEEN_USERS)
             {
                 cadri_core::log_during_request(format!("signup table setup failed: {err}"));
+                return;
+            }
+            if let Err(err) = connection.execute_batch(&cadri_core::schema::sqlite_script(
+                &cadri_core::schema::PROVISIONED_ORGS,
+                true,
+            )) {
+                cadri_core::log_during_request(format!("provision table setup failed: {err}"));
                 return;
             }
         }
@@ -1272,6 +1658,88 @@ pub(crate) fn session_cookie(session: &Session) -> Cookie<'static> {
 
 pub(crate) fn workos_unavailable() -> ApiError {
     ApiError::new(StatusCode::BAD_GATEWAY, "workos_unavailable")
+}
+
+/// Local-part of the email, limited to letters, numbers, and a few separators.
+/// Anything empty or punctuation-only becomes "My team".
+fn team_name_from_email(email: Option<&str>) -> String {
+    let local = email
+        .and_then(|email| email.split_once('@').map(|(local, _)| local))
+        .unwrap_or("");
+    sanitize_team_name(local).unwrap_or_else(|| "My team".to_string())
+}
+
+fn sanitize_team_name(raw: &str) -> Option<String> {
+    let mut name = String::new();
+    for ch in raw.chars() {
+        if name.chars().count() >= 100 {
+            break;
+        }
+        if ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '\'' | '&' | '.') {
+            name.push(ch);
+        }
+    }
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name = name.trim_matches(|ch: char| matches!(ch, '-' | '_' | '\'' | '&' | '.'));
+    if name.chars().any(|ch| ch.is_alphanumeric()) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+fn name_candidates(preferred: Option<&str>, email_name: &str, user_id: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let push = |names: &mut Vec<String>, name: &str| {
+        let Some(name) = sanitize_team_name(name) else {
+            return;
+        };
+        if !names.iter().any(|existing| existing == &name) {
+            names.push(name);
+        }
+    };
+    if let Some(name) = preferred {
+        push(&mut names, name);
+    }
+    push(&mut names, email_name);
+    push(&mut names, "My team");
+    let suffix: String = user_id
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    push(&mut names, &format!("Team {suffix}"));
+    if names.is_empty() {
+        names.push("My team".to_string());
+    }
+    names
+}
+
+fn advisory_key(user_id: &str) -> i64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in user_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    // Keep this off the schema-migration lock key.
+    (hash as i64) ^ 0x5a17_0000_0000_0000u64 as i64
+}
+
+fn refresh_error(err: WorkOsError) -> ApiError {
+    match err {
+        WorkOsError::Api(_) => ApiError::unauthorized(),
+        WorkOsError::Unavailable => workos_unavailable(),
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn nonempty(value: &Option<String>) -> Option<&str> {

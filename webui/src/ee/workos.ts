@@ -24,7 +24,9 @@ export type InviteResult =
 
 const ORG_ERRORS: Record<string, string> = {
   invalid_organization_name: "Enter a team name.",
-  multiple_organizations: "This account is already on more than one team. Switching teams isn't available yet.",
+  multiple_organizations:
+    "This account is on more than one team. Ask an admin of the extra team to remove you, then sign in again.",
+  pending_invitation: "Accept the email invite to your team, then sign in again.",
   workos_unavailable: "Could not create the team. Try again.",
   workos_rejected: "Could not create the team. Try again.",
   stripe_unavailable: "Could not start the trial. Try again.",
@@ -41,6 +43,32 @@ const INVITE_ERRORS: Record<string, string> = {
   workos_rejected: "Could not send the invite. Try again.",
   payment_required: "This team's trial has ended. Open Billing to add a payment method.",
 };
+
+/** Matches the engine: letters, numbers, and a few separators from the email local-part. */
+export function defaultTeamName(email: string | null): string {
+  if (!email) {
+    return "My team";
+  }
+  const at = email.indexOf("@");
+  if (at <= 0) {
+    return "My team";
+  }
+  return sanitizeTeamName(email.slice(0, at)) ?? "My team";
+}
+
+function sanitizeTeamName(raw: string): string | null {
+  let name = "";
+  for (const ch of raw) {
+    if (name.length >= 100) {
+      break;
+    }
+    if (/[\p{L}\p{N} \-_'&.]/u.test(ch)) {
+      name += ch;
+    }
+  }
+  name = name.split(/\s+/).join(" ").replace(/^[-_'&.]+|[-_'&.]+$/g, "");
+  return /\p{L}|\p{N}/u.test(name) ? name : null;
+}
 
 export function signIn(): void {
   const returnTo = `${location.pathname}${location.search}`;
@@ -79,6 +107,13 @@ export async function loadMe(): Promise<MeResult> {
       return {
         kind: "error",
         message: code ? `Could not load the account (${code}).` : "Could not load the account.",
+      };
+    }
+    if (response.status === 409) {
+      const code = await errorCode(response);
+      return {
+        kind: "error",
+        message: ORG_ERRORS[code] ?? "Could not load the account.",
       };
     }
     if (!response.ok) {

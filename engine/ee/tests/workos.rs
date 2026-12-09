@@ -72,6 +72,10 @@ struct Directory {
     /// Raw query strings from `GET /v1/invoices`.
     invoice_queries: Vec<String>,
     invoices: Vec<Value>,
+    /// Organization names WorkOS refuses with `invalid_organization_name`.
+    reject_org_names: Vec<String>,
+    /// The next membership create fails after the organization exists.
+    fail_admin: bool,
 }
 
 #[derive(Clone)]
@@ -335,6 +339,13 @@ async fn mock_create_organization(
     }
     let name = body["name"].as_str().unwrap_or("").to_string();
     let mut directory = mock.directory.lock().unwrap();
+    if directory
+        .reject_org_names
+        .iter()
+        .any(|rejected| rejected == &name)
+    {
+        return api_error("invalid_organization_name");
+    }
     let id = format!("org_new_{}", directory.organizations.len() + 1);
     directory.organizations.push((id.clone(), name.clone()));
     Json(json!({ "object": "organization", "id": id, "name": name })).into_response()
@@ -350,6 +361,13 @@ async fn mock_create_membership(
     }
     let user_id = body["user_id"].as_str().unwrap_or("").to_string();
     let organization_id = body["organization_id"].as_str().unwrap_or("").to_string();
+    if mock.directory.lock().unwrap().fail_admin {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "code": "internal_server_error", "message": "test" })),
+        )
+            .into_response();
+    }
     let role = body["role_slug"].as_str().unwrap_or("").to_string();
     let id = mock_membership_id(&user_id, &organization_id);
     let mut directory = mock.directory.lock().unwrap();
@@ -462,13 +480,19 @@ async fn mock_list_invitations(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let organization_id = query.get("organization_id").cloned().unwrap_or_default();
+    let email = query.get("email").cloned().unwrap_or_default();
     let directory = mock.directory.lock().unwrap();
     let data: Vec<Value> = directory
         .invitations
         .iter()
         .filter(|invitation| {
-            !organization_id.is_empty()
-                && invitation["organization_id"].as_str() == Some(organization_id.as_str())
+            let org_match = organization_id.is_empty()
+                || invitation["organization_id"].as_str() == Some(organization_id.as_str());
+            let email_match = email.is_empty()
+                || invitation["email"]
+                    .as_str()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(&email));
+            org_match && email_match && (!organization_id.is_empty() || !email.is_empty())
         })
         .cloned()
         .collect();
@@ -580,12 +604,38 @@ async fn mock_update_organization(
         .as_str()
         .unwrap_or("")
         .to_string();
-    mock.directory
-        .lock()
-        .unwrap()
-        .stripe_customers
-        .push((id.clone(), customer.clone()));
+    let mut directory = mock.directory.lock().unwrap();
+    if !customer.is_empty() {
+        directory
+            .stripe_customers
+            .push((id.clone(), customer.clone()));
+    }
+    if let Some(name) = body["name"].as_str().filter(|name| !name.is_empty()) {
+        if let Some(slot) = directory
+            .organizations
+            .iter_mut()
+            .find(|(org_id, _)| org_id == &id)
+        {
+            slot.1 = name.to_string();
+        } else if customer.is_empty() {
+            directory.organizations.push((id.clone(), name.to_string()));
+        }
+    }
     Json(json!({ "id": id, "name": body["name"], "stripe_customer_id": customer })).into_response()
+}
+
+async fn mock_delete_organization(
+    State(mock): State<Mock>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !has_api_key(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut directory = mock.directory.lock().unwrap();
+    directory.organizations.retain(|(org_id, _)| org_id != &id);
+    directory.memberships.retain(|(_, org_id, _)| org_id != &id);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn mock_stripe_customer(headers: HeaderMap, body: String) -> Response {
@@ -793,7 +843,9 @@ async fn setup_inner(billing: bool, allowlist: Vec<String>) -> (Router, Mock) {
         .route("/organizations", post(mock_create_organization))
         .route(
             "/organizations/{id}",
-            get(mock_organization).put(mock_update_organization),
+            get(mock_organization)
+                .put(mock_update_organization)
+                .delete(mock_delete_organization),
         )
         .route("/v1/customers", post(mock_stripe_customer))
         .route("/v1/customers/{id}", get(mock_stripe_get_customer))
@@ -1016,7 +1068,7 @@ async fn invalid_bearer_tokens_are_rejected() {
 }
 
 #[tokio::test]
-async fn token_without_org_is_forbidden() {
+async fn token_without_org_provisions_a_team() {
     let (app, mock) = setup().await;
     let token = mock.token(None, now() + 300);
     let (status, _, body) = send(
@@ -1024,8 +1076,108 @@ async fn token_without_org_is_forbidden() {
         get_with("/api/me", &[("authorization", &bearer(&token))]),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body, json!({ "error": "no_organization" }));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user_id"], "user_1");
+    assert_eq!(body["org_id"], "org_new_1");
+    assert_eq!(body["org_name"], "user1");
+    assert_eq!(
+        mock.directory.lock().unwrap().organizations,
+        vec![("org_new_1".to_string(), "user1".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn a_pending_invitation_blocks_a_personal_team() {
+    let (app, mock) = setup().await;
+    seed_invitation(
+        &mock,
+        "invitation_1",
+        "user1@example.com",
+        "pending",
+        "org_1",
+    );
+    let token = mock.token(None, now() + 300);
+    let (status, _, body) = send(
+        &app,
+        get_with("/api/me", &[("authorization", &bearer(&token))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body, json!({ "error": "pending_invitation" }));
+    assert!(mock.directory.lock().unwrap().organizations.is_empty());
+    assert!(mock.directory.lock().unwrap().memberships.is_empty());
+}
+
+#[tokio::test]
+async fn an_invited_membership_replaces_an_empty_personal_team() {
+    let (app, mock) = setup().await;
+    let cookie = no_org_cookie(&mock);
+    let (status, _, me) = send(&app, get_with("/api/me", &[("cookie", &cookie)])).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["org_id"], "org_new_1");
+    seed_membership(&mock, "org_1");
+
+    let (status, _, me) = send(&app, get_with("/api/me", &[("cookie", &cookie)])).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["org_id"], "org_1");
+    let directory = mock.directory.lock().unwrap();
+    assert!(directory
+        .organizations
+        .iter()
+        .all(|(id, _)| id != "org_new_1"));
+    assert!(directory
+        .memberships
+        .iter()
+        .all(|(_, org_id, _)| org_id != "org_new_1"));
+}
+
+#[tokio::test]
+async fn a_rejected_default_name_falls_back_to_my_team() {
+    let (app, mock) = setup().await;
+    mock.directory.lock().unwrap().reject_org_names = vec!["user1".to_string()];
+    let token = mock.token(None, now() + 300);
+    let (status, _, body) = send(
+        &app,
+        get_with("/api/me", &[("authorization", &bearer(&token))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["org_name"], "My team");
+    assert_eq!(
+        mock.directory.lock().unwrap().organizations,
+        vec![("org_new_1".to_string(), "My team".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_admin_membership_deletes_the_new_organization() {
+    let (app, mock) = setup().await;
+    mock.directory.lock().unwrap().fail_admin = true;
+    let token = mock.token(None, now() + 300);
+    let (status, _, _) = send(
+        &app,
+        get_with("/api/me", &[("authorization", &bearer(&token))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let directory = mock.directory.lock().unwrap();
+    assert!(directory.organizations.is_empty());
+    assert!(directory.memberships.is_empty());
+}
+
+#[tokio::test]
+async fn two_sign_ins_at_once_create_one_team() {
+    let (app, mock) = setup().await;
+    let cookie = no_org_cookie(&mock);
+    let (first, second) = tokio::join!(
+        send(&app, get_with("/api/me", &[("cookie", &cookie)])),
+        send(&app, get_with("/api/me", &[("cookie", &cookie)])),
+    );
+    assert_eq!(first.0, StatusCode::OK, "{}", first.2);
+    assert_eq!(second.0, StatusCode::OK, "{}", second.2);
+    assert_eq!(first.2["org_id"], "org_new_1");
+    assert_eq!(second.2["org_id"], "org_new_1");
+    assert_eq!(mock.directory.lock().unwrap().organizations.len(), 1);
 }
 
 #[tokio::test]
@@ -1153,8 +1305,8 @@ async fn device_token_binds_a_sole_existing_team() {
 }
 
 #[tokio::test]
-async fn device_token_without_a_team_stays_naked() {
-    let (app, _) = setup().await;
+async fn device_token_without_a_team_provisions_one() {
+    let (app, mock) = setup().await;
     let (status, _, body) = send(
         &app,
         request(
@@ -1165,11 +1317,13 @@ async fn device_token_without_a_team_stays_naked() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(mock.refreshes.load(Ordering::SeqCst), 1);
     let auth = bearer(body["access_token"].as_str().unwrap());
     let (status, _, me) = send(&app, get_with("/api/me", &[("authorization", &auth)])).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(me, json!({ "error": "no_organization" }));
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["org_id"], "org_new_1");
+    assert_eq!(me["org_name"], "user1");
 }
 
 #[tokio::test]
@@ -1255,17 +1409,10 @@ async fn plugin_upload(app: &Router, tokens: &Value) -> (StatusCode, Value) {
 }
 
 #[tokio::test]
-async fn plugin_team_created_after_device_login_uploads_once_refreshed() {
-    let (app, mock) = setup().await;
+async fn plugin_device_login_without_a_team_uploads_immediately() {
+    let (app, _) = setup().await;
     let tokens = device_login(&app, "approved-no-org").await;
     let (status, body) = plugin_upload(&app, &tokens).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body, json!({ "error": "no_organization" }));
-
-    seed_membership(&mock, "org_1");
-    let (status, refreshed) = plugin_refresh(&app, tokens["refresh_token"].as_str().unwrap()).await;
-    assert_eq!(status, StatusCode::OK, "{refreshed}");
-    let (status, body) = plugin_upload(&app, &refreshed).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
@@ -1322,14 +1469,13 @@ async fn plugin_with_a_revoked_refresh_token_is_told_to_sign_in() {
 async fn plugin_auth_failures_are_counted_for_alerts() {
     let (app, mock) = setup().await;
     let tokens = device_login(&app, "approved-no-org").await;
-    plugin_upload(&app, &tokens).await;
+    let (status, body) = plugin_upload(&app, &tokens).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let expired = json!({ "access_token": mock.token(Some("org_1"), now() - 3600) });
     plugin_upload(&app, &expired).await;
     let (_, body) = send_raw(&app, get_with("/metrics", &[])).await;
     let body = String::from_utf8(body).unwrap();
-    assert!(body.contains(
-        "cadri_auth_failures_total{error=\"no_organization\",route=\"/api/sessions\",synthetic=\"false\"}"
-    ));
+    assert!(!body.contains("error=\"no_organization\""));
     assert!(body.contains(
         "cadri_auth_failures_total{error=\"unauthorized\",route=\"/api/sessions\",synthetic=\"false\"}"
     ));
@@ -1501,17 +1647,26 @@ async fn cookie_without_org_binds_the_sole_team() {
 }
 
 #[tokio::test]
-async fn cookie_without_org_or_team_stays_forbidden_without_refreshing() {
+async fn cookie_without_org_or_team_provisions_one_and_keeps_it() {
     let (app, mock) = setup().await;
     let cookie = no_org_cookie(&mock);
-    for _ in 0..3 {
-        let (status, headers, body) =
-            send(&app, get_with("/api/sessions", &[("cookie", &cookie)])).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(body, json!({ "error": "no_organization" }));
-        assert!(set_cookie(&headers, cadri_ee::SESSION_COOKIE).is_none());
-    }
-    assert_eq!(mock.refreshes.load(Ordering::SeqCst), 0);
+    let (status, headers, body) =
+        send(&app, get_with("/api/sessions", &[("cookie", &cookie)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!([]));
+    let refreshed = set_cookie(&headers, cadri_ee::SESSION_COOKIE).expect("provisioned session");
+    assert_eq!(mock.refreshes.load(Ordering::SeqCst), 1);
+
+    let (status, headers, me) = send(
+        &app,
+        get_with("/api/me", &[("cookie", &cookie_pair(refreshed))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["org_id"], "org_new_1");
+    assert_eq!(me["org_name"], "user1");
+    assert!(set_cookie(&headers, cadri_ee::SESSION_COOKIE).is_none());
+    assert_eq!(mock.refreshes.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1718,7 +1873,7 @@ async fn several_memberships_are_not_a_team_switcher() {
 }
 
 #[tokio::test]
-async fn a_session_that_already_has_an_organization_does_not_create_another() {
+async fn naming_renames_the_organization_already_on_the_session() {
     let (app, mock) = setup().await;
     let cookie = encrypted_session(&mock.valid_token("org_1"), "good-refresh");
     let (status, headers, body) = send(
@@ -1731,10 +1886,15 @@ async fn a_session_that_already_has_an_organization_does_not_create_another() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body, json!({ "error": "already_in_organization" }));
-    assert!(set_cookie(&headers, cadri_ee::SESSION_COOKIE).is_none());
-    assert!(mock.directory.lock().unwrap().organizations.is_empty());
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["org_id"], "org_1");
+    assert_eq!(body["org_name"], "Company B");
+    assert!(set_cookie(&headers, cadri_ee::SESSION_COOKIE).is_some());
+    assert_eq!(
+        mock.directory.lock().unwrap().organizations,
+        vec![("org_1".to_string(), "Company B".to_string())]
+    );
+    assert!(mock.directory.lock().unwrap().admin_roles.is_empty());
     assert_eq!(mock.refreshes.load(Ordering::SeqCst), 0);
 }
 
@@ -1754,8 +1914,12 @@ async fn an_expired_session_keeps_its_organization() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["org_id"], "org_1");
+    assert_eq!(body["org_name"], "Company B");
     assert!(set_cookie(&headers, cadri_ee::SESSION_COOKIE).is_some());
-    assert!(mock.directory.lock().unwrap().organizations.is_empty());
+    assert_eq!(
+        mock.directory.lock().unwrap().organizations,
+        vec![("org_1".to_string(), "Company B".to_string())]
+    );
 }
 
 #[tokio::test]
@@ -1843,7 +2007,7 @@ async fn invitations_report_an_existing_member_or_invite() {
 }
 
 #[tokio::test]
-async fn an_invitation_requires_an_organization() {
+async fn an_invitation_provisions_a_team_when_the_session_has_none() {
     let (app, mock) = setup().await;
     let cookie = no_org_cookie(&mock);
     let (status, _, body) = send(
@@ -1856,8 +2020,11 @@ async fn an_invitation_requires_an_organization() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body, json!({ "error": "no_organization" }));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["email"], "dev2@companya.example");
+    let invitations = mock.directory.lock().unwrap().invitations.clone();
+    assert_eq!(invitations.len(), 1);
+    assert_eq!(invitations[0]["organization_id"], "org_new_1");
 
     let (status, _, body) = send(
         &app,
@@ -1885,7 +2052,7 @@ async fn an_invitation_requires_an_organization() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body, json!({ "error": "invalid_email" }));
-    assert!(mock.directory.lock().unwrap().invitations.is_empty());
+    assert_eq!(mock.directory.lock().unwrap().invitations.len(), 1);
 }
 
 fn seed_user(mock: &Mock, id: &str, email: &str, first_name: &str, last_name: &str) {
@@ -3333,9 +3500,9 @@ async fn workos_token_isolates_team_and_personal_books() {
         get_with("/api/memories", &[("authorization", naked.as_str())]),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"], "no_organization");
-    let (status, _, body) = send(
+    assert_ne!(body["error"], "no_organization");
+    assert_ne!(status, StatusCode::OK);
+    let (status, bytes) = send_raw(
         &app,
         get_with(
             "/git/team.git/info/refs?service=git-upload-pack",
@@ -3343,8 +3510,13 @@ async fn workos_token_isolates_team_and_personal_books() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"], "no_organization");
+    assert_ne!(status, StatusCode::OK);
+    assert!(!bytes
+        .windows(ada_commit.len())
+        .any(|window| window == ada_commit.as_bytes()));
+    assert!(!bytes
+        .windows(b"no_organization".len())
+        .any(|window| window == b"no_organization"));
 }
 
 #[tokio::test]

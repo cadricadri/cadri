@@ -24,7 +24,7 @@ import {
   markBriefingSeen,
   TrustBriefing,
 } from "./briefing";
-import type { InviteResult, Me, OrgResult } from "./ee/workos";
+import { defaultTeamName, type InviteResult, type Me, type OrgResult } from "./ee/workos";
 import {
   CopyButton,
   INSTALL_BODY,
@@ -43,6 +43,34 @@ import { loadProjects } from "./projects";
 type WorkosModule = typeof import("./ee/workos");
 
 const INSTALL_SKIP_KEY = "cadri.onboarding.install.skipped";
+
+function teamNamedKey(userId: string): string {
+  return `cadri.teamNamed.${userId}`;
+}
+
+function teamNameConfirmed(userId: string): boolean {
+  try {
+    return localStorage.getItem(teamNamedKey(userId)) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function markTeamNamed(userId: string): void {
+  try {
+    localStorage.setItem(teamNamedKey(userId), "1");
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Sign-in provisions a team named from the email. Ask once before treating that as final. */
+function needsTeamName(me: Me): boolean {
+  if (teamNameConfirmed(me.user_id)) {
+    return false;
+  }
+  return me.org_name === defaultTeamName(me.email);
+}
 /** First-minute refresh while the install screen is waiting for a session. */
 const INSTALL_POLL_MS = 2_000;
 
@@ -51,7 +79,7 @@ type Gate =
   | { kind: "token"; message: string }
   | { kind: "redirecting" }
   | { kind: "briefing"; next: "organization" | "install"; mode: AuthMode; me: Me | null; flow: "install" | "join" }
-  | { kind: "organization" }
+  | { kind: "organization"; me: Me | null }
   | { kind: "install"; mode: AuthMode; me: Me | null; flow: "install" | "join" }
   | { kind: "error"; message: string }
   | { kind: "app"; mode: AuthMode; me: Me | null };
@@ -170,7 +198,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           });
           return;
         }
-        setGate({ kind: "organization" });
+        setGate({ kind: "organization", me: null });
         return;
       }
       if (result.kind === "error") {
@@ -178,6 +206,20 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         return;
       }
       const me = result.kind === "ok" ? result.me : null;
+      if (me && needsTeamName(me)) {
+        if (!briefingSeen() && !briefingDoneThisSession()) {
+          setGate({
+            kind: "briefing",
+            next: "organization",
+            mode: "workos",
+            me,
+            flow: "install",
+          });
+          return;
+        }
+        setGate({ kind: "organization", me });
+        return;
+      }
       if (me && !installSkipped()) {
         const flow = await detectOnboarding(authHeaders("workos"), me.user_id);
         if (cancelled) {
@@ -324,7 +366,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             history.replaceState(null, "", url.pathname + url.search + url.hash);
           }
           if (gate.next === "organization") {
-            setGate({ kind: "organization" });
+            setGate({ kind: "organization", me: gate.me });
             return;
           }
           setGate({ kind: "install", mode: gate.mode, me: gate.me, flow: gate.flow });
@@ -333,8 +375,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     );
   }
   if (gate.kind === "organization") {
+    const named = gate.me;
     return (
       <OrganizationGate
+        onSkip={
+          named
+            ? () => {
+                markTeamNamed(named.user_id);
+                warmMemoryBooks(authHeaders("workos"), named);
+                setGate({ kind: "install", mode: "workos", me: named, flow: "install" });
+              }
+            : null
+        }
         onSubmit={async (name) => {
           const api = workosRef.current;
           if (!api) {
@@ -353,6 +405,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             setGate({ kind: "redirecting" });
             api.signIn();
           } else if (result.kind === "ok") {
+            markTeamNamed(result.me.user_id);
             warmMemoryBooks(authHeaders("workos"), result.me);
             setGate({ kind: "install", mode: "workos", me: result.me, flow: "install" });
           }
@@ -471,14 +524,22 @@ function InstallGate({
     const started = Date.now();
     const arm = () => {
       timer = window.setTimeout(() => {
-        arm();
-        void tick();
+        void tick().finally(() => {
+          if (!cancelled) {
+            arm();
+          }
+        });
       }, pollDelay(Date.now() - started, INSTALL_POLL_MS));
     };
     const tick = async () => {
       try {
         const response = await fetch("/api/sessions", { headers: headers() });
         if (cancelled) {
+          return;
+        }
+        if (response.status === 401 || response.status === 403 || response.status === 409) {
+          cancelled = true;
+          window.clearTimeout(timer);
           return;
         }
         if (!response.ok) {
@@ -563,7 +624,13 @@ async function detectOnboarding(
   }
 }
 
-function OrganizationGate({ onSubmit }: { onSubmit: (name: string) => Promise<OrgResult> }) {
+function OrganizationGate({
+  onSubmit,
+  onSkip,
+}: {
+  onSubmit: (name: string) => Promise<OrgResult>;
+  onSkip: (() => void) | null;
+}) {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -578,7 +645,7 @@ function OrganizationGate({ onSubmit }: { onSubmit: (name: string) => Promise<Or
     if (!name) {
       return;
     }
-    setNote("Creating the team…");
+    setNote("Saving the team…");
     setBusy(true);
     void onSubmit(name).then((result) => {
       if (result.kind === "error") {
@@ -611,8 +678,13 @@ function OrganizationGate({ onSubmit }: { onSubmit: (name: string) => Promise<Or
         </label>
         <div className="form-actions">
           <button className="btn" type="submit" disabled={busy}>
-            Create team
+            Save team
           </button>
+          {onSkip ? (
+            <button className="btn ghost" type="button" disabled={busy} onClick={onSkip}>
+              Skip for now
+            </button>
+          ) : null}
           <p className="form-status" role="status">
             {note}
           </p>

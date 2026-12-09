@@ -283,6 +283,23 @@ pub static SEEN_USERS: Table = Table {
     indexes: &[],
 };
 
+/// Organizations this engine created for a user. Used to drop an empty duplicate
+/// when an invite or a second pod also created one.
+pub static PROVISIONED_ORGS: Table = Table {
+    name: "provisioned_orgs",
+    columns: &[
+        text_required("org_id"),
+        text_required("user_id"),
+        int_required("created_at"),
+    ],
+    primary_key: &["org_id"],
+    indexes: &[Index {
+        name: "provisioned_orgs_user",
+        columns: "user_id",
+        gin: false,
+    }],
+};
+
 pub const TABLES: &[&Table] = &[
     &SESSIONS,
     &PROJECTS,
@@ -290,6 +307,7 @@ pub const TABLES: &[&Table] = &[
     &BILLING,
     &BILLING_EVENTS,
     &SEEN_USERS,
+    &PROVISIONED_ORGS,
 ];
 
 /// Soft product cap; creating the next project returns `project_limit`.

@@ -12,7 +12,7 @@ use sqlx::{Connection, PgPool, Row};
 use crate::db::{self, IncomingSession, SessionFields, SessionRecord, SessionView, StoredSession};
 use crate::schema::{self, Dialect};
 
-pub(crate) const LATEST: i64 = 4;
+pub(crate) const LATEST: i64 = 5;
 
 /// Sessions read per batch when migration 4 fills `search_document`.
 const REINDEX_BATCH: i64 = 200;
@@ -165,6 +165,7 @@ fn migration_sql(version: i64) -> Vec<String> {
         }
         // Tokens only; a hit's text is rebuilt from `view`. The GIN index follows the fill.
         4 => vec!["ALTER TABLE sessions ADD COLUMN search_document TSVECTOR".into()],
+        5 => schema::create_statements(&schema::PROVISIONED_ORGS, Dialect::Postgres, false),
         _ => Vec::new(),
     }
 }

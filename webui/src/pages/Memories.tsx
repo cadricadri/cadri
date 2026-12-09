@@ -204,6 +204,7 @@ export default function Memories() {
       return;
     }
     let cancel = false;
+    let timer = 0;
 
     const loadSessions = async () => {
       try {
@@ -213,6 +214,13 @@ export default function Memories() {
         }
         if (response.status === 401) {
           session.unauthorized();
+          cancel = true;
+          window.clearTimeout(timer);
+          return;
+        }
+        if (response.status === 403 || response.status === 409) {
+          cancel = true;
+          window.clearTimeout(timer);
           return;
         }
         if (!response.ok) {
@@ -249,12 +257,16 @@ export default function Memories() {
 
     void loadSessions();
     const started = Date.now();
-    let timer = 0;
     const arm = () => {
       timer = window.setTimeout(() => {
-        void loadSessions();
-        void watchBook();
-        arm();
+        void (async () => {
+          await loadSessions();
+          if (cancel) {
+            return;
+          }
+          void watchBook();
+          arm();
+        })();
       }, pollDelay(Date.now() - started, EMPTY_BOOK_POLL_MS));
     };
     arm();
