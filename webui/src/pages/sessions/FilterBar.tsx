@@ -54,17 +54,6 @@ export function SessionFilters({
 }) {
   return (
     <div className="session-filters">
-      <label className="filter-select session-search">
-        <span className="filter-label">Search</span>
-        <input
-          type="search"
-          value={filters.q ?? ""}
-          placeholder="Words from a past session"
-          autoComplete="off"
-          spellCheck={false}
-          onChange={(event) => onChange({ q: event.target.value || null })}
-        />
-      </label>
       <div className="filter-grid">
         <Select
           label="Project"
@@ -96,6 +85,17 @@ export function SessionFilters({
           onChange={(user) => onChange({ user })}
         />
       </div>
+      <label className="filter-select session-search">
+        <span className="filter-label">Search</span>
+        <input
+          type="search"
+          value={filters.q ?? ""}
+          placeholder="Words from a past session"
+          autoComplete="off"
+          spellCheck={false}
+          onChange={(event) => onChange({ q: event.target.value || null })}
+        />
+      </label>
     </div>
   );
 }
