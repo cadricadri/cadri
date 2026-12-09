@@ -8,14 +8,31 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::schema;
+use crate::search;
 use crate::transcript;
 
 /// Bump when the on-disk shape changes. Version 1 adds summary columns and renames
 /// `transcripts` to `sessions`. Version 4 renames that table. Version 5 is the sessions
 /// table with a `cwd` column; version 6 drops it. Version 7 keeps the parsed chat,
-/// plans, and tool names, and drops the raw transcript. Versions 2 and 3 predate the
-/// reset to 1 and are dropped.
-pub const SCHEMA_VERSION: i64 = 8;
+/// plans, and tool names, and drops the raw transcript. Version 9 adds the session search
+/// index. Versions 2 and 3 predate the reset to 1 and are dropped.
+pub const SCHEMA_VERSION: i64 = 9;
+
+/// SQLite full-text search is an FTS5 virtual table; it cannot be a column on `sessions`.
+/// FTS5 rows are keyed by an integer rowid. `sessions` has a text primary key, so its
+/// implicit rowid may be renumbered by VACUUM (which `migrate` runs); `session_search_ids`
+/// holds an INTEGER PRIMARY KEY that VACUUM keeps. The index is contentless: it stores
+/// tokens, not the text, and a hit's text is rebuilt from the session's `view`.
+const SEARCH_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS session_search_ids (
+    doc_id INTEGER PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    UNIQUE (org_id, session_id)
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS session_search USING fts5(
+    body, content = '', contentless_delete = 1, tokenize = 'porter unicode61'
+);";
 
 /// Columns derived from `content` by `transcript::parse`, added when upgrading a v1 file.
 const SUMMARY_COLUMNS: &[&str] = &[
@@ -282,10 +299,13 @@ pub fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
                 true
             }
             5..=7 => true,
+            8 => false,
             _ => {
                 transaction.execute_batch(
                     "DROP TABLE IF EXISTS transcripts;
                      DROP TABLE IF EXISTS sessions;
+                     DROP TABLE IF EXISTS session_search;
+                     DROP TABLE IF EXISTS session_search_ids;
                      DROP TABLE IF EXISTS projects;
                      DROP TABLE IF EXISTS project_members;
                      DROP TABLE IF EXISTS memory_repos;",
@@ -298,9 +318,12 @@ pub fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
             project_sessions(&transaction)?;
         }
         ensure_project_schema(&transaction)?;
-        for statement in schema::index_statements(&schema::SESSIONS, true) {
+        for statement in schema::index_statements(&schema::SESSIONS, schema::Dialect::Sqlite, true)
+        {
             transaction.execute_batch(&format!("{statement};"))?;
         }
+        transaction.execute_batch(SEARCH_SCHEMA)?;
+        reindex_all(&transaction)?;
         check_session_schema(&transaction)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;
@@ -320,7 +343,140 @@ fn check_session_schema(connection: &Connection) -> rusqlite::Result<()> {
         .map_err(rusqlite::Error::InvalidColumnName)?;
     schema::check_sqlite(connection, &schema::PROJECT_MEMBERS)
         .map_err(rusqlite::Error::InvalidColumnName)?;
+    let search_tables: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'table' AND name IN ('session_search', 'session_search_ids')",
+        [],
+        |row| row.get(0),
+    )?;
+    if search_tables != 2 {
+        return Err(rusqlite::Error::InvalidColumnName(
+            "the session search index is missing".into(),
+        ));
+    }
     Ok(())
+}
+
+/// Rebuild the search index from every stored session's parsed chat.
+fn reindex_all(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch("DELETE FROM session_search; DELETE FROM session_search_ids;")?;
+    let rows = {
+        let mut statement = connection.prepare("SELECT org_id, session_id, view FROM sessions")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (org_id, session_id, view) in rows {
+        let view: SessionView = serde_json::from_str(&view).unwrap_or_default();
+        index_session(connection, &org_id, &session_id, &search::index_text(&view))?;
+    }
+    Ok(())
+}
+
+/// Replace one session's search document. An empty document leaves the session out.
+pub(crate) fn index_session(
+    connection: &Connection,
+    org_id: &str,
+    session_id: &str,
+    text: &str,
+) -> rusqlite::Result<()> {
+    let existing: Option<i64> = connection
+        .query_row(
+            "SELECT doc_id FROM session_search_ids WHERE org_id = ?1 AND session_id = ?2",
+            params![org_id, session_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(doc_id) = existing {
+        connection.execute("DELETE FROM session_search WHERE rowid = ?1", [doc_id])?;
+    }
+    if text.is_empty() {
+        if let Some(doc_id) = existing {
+            connection.execute("DELETE FROM session_search_ids WHERE doc_id = ?1", [doc_id])?;
+        }
+        return Ok(());
+    }
+    let doc_id = match existing {
+        Some(doc_id) => doc_id,
+        None => {
+            connection.execute(
+                "INSERT INTO session_search_ids (org_id, session_id) VALUES (?1, ?2)",
+                params![org_id, session_id],
+            )?;
+            connection.last_insert_rowid()
+        }
+    };
+    connection.execute(
+        "INSERT INTO session_search (rowid, body) VALUES (?1, ?2)",
+        params![doc_id, text],
+    )?;
+    Ok(())
+}
+
+/// Who is searching and the session list's filters. `None` matches everything.
+#[derive(Debug, Default)]
+pub(crate) struct SessionSearch {
+    pub user_id: String,
+    pub project_id: Option<String>,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub owner: Option<String>,
+    /// Normalized RFC 3339; the session started at or after this.
+    pub from: Option<String>,
+    /// Normalized RFC 3339; the session started before this.
+    pub to: Option<String>,
+}
+
+/// Sessions in `org_id` the caller may see that match any of `terms`, best first.
+pub(crate) fn search(
+    connection: &Connection,
+    org_id: &str,
+    terms: &[String],
+    filters: &SessionSearch,
+    limit: usize,
+) -> rusqlite::Result<Vec<StoredSession>> {
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "WITH hits AS (
+           SELECT ids.org_id AS hit_org, ids.session_id AS hit_session,
+                  bm25(session_search) AS rank
+           FROM session_search JOIN session_search_ids ids ON ids.doc_id = session_search.rowid
+           WHERE session_search MATCH ?1 AND ids.org_id = ?2
+         )
+         SELECT {columns}, view FROM hits
+         JOIN sessions ON sessions.org_id = hit_org AND sessions.session_id = hit_session
+         WHERE 1 = 1 {filters}
+         ORDER BY rank
+         LIMIT ?10",
+        columns = schema::SESSION_COLUMNS,
+        filters = schema::SESSION_SEARCH_FILTERS,
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(
+        params![
+            search::fts5_query(terms),
+            org_id,
+            filters.user_id,
+            filters.project_id,
+            filters.harness,
+            filters.model,
+            filters.owner,
+            filters.from,
+            filters.to,
+            limit as i64,
+        ],
+        stored_from_row,
+    )?;
+    rows.collect()
 }
 
 fn ensure_project_schema(connection: &Connection) -> rusqlite::Result<()> {
@@ -329,10 +485,12 @@ fn ensure_project_schema(connection: &Connection) -> rusqlite::Result<()> {
     }
     connection.execute_batch(&schema::sqlite_script(&schema::PROJECTS, true))?;
     connection.execute_batch(&schema::sqlite_script(&schema::PROJECT_MEMBERS, true))?;
-    for statement in schema::index_statements(&schema::PROJECTS, true) {
+    for statement in schema::index_statements(&schema::PROJECTS, schema::Dialect::Sqlite, true) {
         connection.execute_batch(&format!("{statement};"))?;
     }
-    for statement in schema::index_statements(&schema::PROJECT_MEMBERS, true) {
+    for statement in
+        schema::index_statements(&schema::PROJECT_MEMBERS, schema::Dialect::Sqlite, true)
+    {
         connection.execute_batch(&format!("{statement};"))?;
     }
     Ok(())
@@ -485,6 +643,7 @@ pub(crate) struct SessionWrite {
     pub tool_counts: String,
     pub has_writes: bool,
     pub summary_model: Option<String>,
+    pub search_text: String,
 }
 
 pub(crate) fn session_write(incoming: &IncomingSession) -> SessionWrite {
@@ -499,6 +658,7 @@ pub(crate) fn session_write(incoming: &IncomingSession) -> SessionWrite {
     let view = SessionView::from_parsed(parsed);
     let view_json = serde_json::to_string(&view).unwrap_or_else(|_| "{}".into());
     SessionWrite {
+        search_text: search::index_text(&view),
         thread_id,
         preview: shown,
         bytes: view_json.len() as i64,
@@ -647,7 +807,7 @@ fn row_to_session(row: &rusqlite::Row) -> rusqlite::Result<SessionRecord> {
     }))
 }
 
-fn normalize_time(text: &str) -> Option<String> {
+pub(crate) fn normalize_time(text: &str) -> Option<String> {
     chrono::DateTime::parse_from_rfc3339(text).ok().map(|time| {
         time.with_timezone(&Utc)
             .to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -700,6 +860,10 @@ pub(crate) fn upsert(
         &incoming.git_root,
     ];
     connection.execute(&sql, &values[..])?;
+    // A session that cannot be indexed is still stored; the upload must not fail over search.
+    if let Err(err) = index_session(connection, org_id, &write.thread_id, &write.search_text) {
+        eprintln!("failed to index session {}: {err}", write.thread_id);
+    }
 
     let session = connection.query_row(
         &schema::session_by_id(schema::Dialect::Sqlite),
@@ -731,19 +895,21 @@ pub(crate) fn get(
         .query_row(
             &schema::session_with_view(schema::Dialect::Sqlite),
             params![org_id, session_id],
-            |row| {
-                let view = row
-                    .get::<_, String>("view")
-                    .ok()
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_default();
-                Ok(StoredSession {
-                    session: row_to_session(row)?,
-                    view,
-                })
-            },
+            stored_from_row,
         )
         .optional()
+}
+
+fn stored_from_row(row: &rusqlite::Row) -> rusqlite::Result<StoredSession> {
+    let view = row
+        .get::<_, String>("view")
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    Ok(StoredSession {
+        session: row_to_session(row)?,
+        view,
+    })
 }
 
 #[cfg(test)]
@@ -1291,6 +1457,43 @@ mod tests {
         assert_eq!(user_version(&connection), SCHEMA_VERSION);
         upsert(&connection, "default", "u", &incoming("new", "ok")).unwrap();
         assert_eq!(list(&connection, "default").unwrap()[0].preview, "ok");
+    }
+
+    #[test]
+    fn upgrade_from_v8_indexes_existing_sessions() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&schema::sqlite_script(&schema::SESSIONS, false))
+            .unwrap();
+        connection
+            .execute_batch(&schema::sqlite_script(&schema::PROJECTS, false))
+            .unwrap();
+        connection
+            .execute_batch(&schema::sqlite_script(&schema::PROJECT_MEMBERS, false))
+            .unwrap();
+        let view = SessionView::from_parsed(transcript::parse(CLAUDE, None));
+        connection
+            .execute(
+                "INSERT INTO sessions (org_id, session_id, created_at, updated_at, user_id, view)
+                 VALUES ('default', 'kept', '2026-10-08T00:00:00.000Z',
+                         '2026-10-08T00:00:00.000Z', 'u', ?1)",
+                params![serde_json::to_string(&view).unwrap()],
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 8).unwrap();
+        migrate(&mut connection).unwrap();
+        assert_eq!(user_version(&connection), SCHEMA_VERSION);
+        let terms = search::terms("vercel");
+        let mine = SessionSearch {
+            user_id: "u".into(),
+            ..Default::default()
+        };
+        let found = search(&connection, "default", &terms, &mine, 5).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].session.session_id, "kept");
+        assert!(search(&connection, "other", &terms, &mine, 5)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

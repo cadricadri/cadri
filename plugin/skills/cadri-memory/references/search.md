@@ -20,6 +20,8 @@ On a prompt whose words appear in a book, Cadri prints matching lines, rare word
 
 3. **Revise the search.** A miss, or a crowd of weak hits, means the word was off. Take a better word from the index or from a line you already found, and search again. Hand a broad sweep to an exploration subagent so the hits stay out of your context.
 
-4. **Use what you found.** Apply preferences and decisions as defaults. When memory conflicts with the code or with what the user says, trust the current evidence, say so, and let the keeper fix memory afterwards.
+4. **Look up what happened before.** When the books do not say why something was decided, how a past failure was fixed, or what a teammate tried, call `cadri_search` with `query` set to a few distinctive words, or run `cadri memory search --query "<words>"`. It returns a few memory lines and up to three past sessions from this project, including teammates' sessions, whole or cut to the part that matches. Read a cut session in full with `cadri memory session <id>`. Sessions record what was said at the time, so check them against the current code.
+
+5. **Use what you found.** Apply preferences and decisions as defaults. When memory conflicts with the code or with what the user says, trust the current evidence, say so, and let the keeper fix memory afterwards.
 
 Don't load memory for tasks it cannot inform (a one-line edit, a question fully answered by the open file), and don't re-read files already in your context.

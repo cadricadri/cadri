@@ -33,7 +33,7 @@ from .memory import context, digests, editapi, push, repair, sync
 from . import mcp as mcp_server
 from .state import Session
 from .memory.layout import has_lessons
-from . import health, telemetry, update
+from . import health, sessions, telemetry, update
 from . import version as plugin_version
 from .upload import post_session
 
@@ -599,12 +599,24 @@ def cmd_discover(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_show(args: argparse.Namespace) -> int:
+def print_session(thread_id: str, url: str | None) -> int:
+    """A session from this machine, else from the server, which includes shared teammates' sessions."""
     for ref in discover_all():
-        if ref.thread_id == args.thread_id:
+        if ref.thread_id == thread_id:
             sys.stdout.write(read_session_content(ref))
             return 0
-    raise CliError(f"no local session {args.thread_id}; list them with cadri discover")
+    try:
+        detail = sessions.fetch(auth.server_url(url), thread_id)
+    except sessions.Unavailable as exc:
+        raise CliError(f"no local session {thread_id}, and the server could not be asked: {exc}") from exc
+    if detail is None:
+        raise CliError(f"no session {thread_id} on this machine or on the server for this account")
+    sys.stdout.write(sessions.render_session(detail))
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    return print_session(args.thread_id, getattr(args, "url", None))
 
 
 def team_projects(base: str) -> list[dict]:
@@ -834,6 +846,10 @@ def memory_status(args: argparse.Namespace) -> int:
 
 
 def memory_search(args: argparse.Namespace) -> int:
+    if args.query:
+        base = auth.server_url(args.url)
+        sys.stdout.write(sessions.render_search(base, args.query, cwd=Path.cwd(), all_projects=args.all_projects))
+        return 0
     harness = args.harness or os.environ.get("CADRI_HARNESS") or "cursor"
     session_id = args.session or os.environ.get("CADRI_SESSION_ID")
     prompt = args.prompt
@@ -871,6 +887,8 @@ def cmd_memory(args: argparse.Namespace) -> int:
             return memory_sync(args)
         if action == "search":
             return memory_search(args)
+        if action == "session":
+            return print_session(args.thread_id, args.url)
         book = bk.open_book(args.scope, args.url, project_id=project_id)
         if action == "clone":
             bk.ensure_clone(book)
@@ -954,8 +972,9 @@ def build_parser() -> argparse.ArgumentParser:
     discover.add_argument("--days", type=float, default=None, help="Day window (default 30, or 60 with --seed)")
     discover.set_defaults(func=cmd_discover)
 
-    show = sub.add_parser("show", help="Print one local session")
+    show = sub.add_parser("show", help="Print one session, from this machine or the server")
     show.add_argument("thread_id")
+    show.add_argument("--url", default=None)
     show.set_defaults(func=cmd_show)
 
     project_cmd = sub.add_parser("project", help="List or link Cadri projects for this machine")
@@ -1029,6 +1048,19 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("--session", default=None, help="read that session's latest prompt (default: $CADRI_SESSION_ID)")
     search.add_argument("--harness", default=None, help="the session's harness (default: $CADRI_HARNESS or cursor)")
     search.add_argument("--prompt", default=None, help="search this text instead of the session's latest prompt")
+    search.add_argument(
+        "--query",
+        default=None,
+        help="words to look up in memory and in past sessions; prints a few of each",
+    )
+    search.add_argument(
+        "--all-projects",
+        action="store_true",
+        help="with --query, search every session this account can see, not only this project's",
+    )
+
+    session_cmd = child("session", "Print one past session, from this machine or the server")
+    session_cmd.add_argument("thread_id")
 
     write = scoped("write", "Write one file through the edit API")
     write.add_argument("path")

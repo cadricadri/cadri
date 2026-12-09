@@ -12,7 +12,10 @@ use sqlx::{Connection, PgPool, Row};
 use crate::db::{self, IncomingSession, SessionFields, SessionRecord, SessionView, StoredSession};
 use crate::schema::{self, Dialect};
 
-pub(crate) const LATEST: i64 = 3;
+pub(crate) const LATEST: i64 = 4;
+
+/// Sessions read per batch when migration 4 fills `search_document`.
+const REINDEX_BATCH: i64 = 200;
 
 const LOCK_KEY: i64 = 4_102_186;
 
@@ -99,6 +102,19 @@ async fn migrate_locked(
             .await
             .map_err(|err| format!("migration {version} failed: {err}"))?;
         }
+        if version == 4 {
+            reindex_all(&mut transaction)
+                .await
+                .map_err(|err| format!("migration {version} failed: {err}"))?;
+            // One GIN build after the fill is cheaper than updating the index row by row.
+            crate::telemetry::time_postgres(
+                "migrate",
+                sqlx::query("CREATE INDEX sessions_search ON sessions USING GIN (search_document)")
+                    .execute(&mut *transaction),
+            )
+            .await
+            .map_err(|err| format!("migration {version} failed: {err}"))?;
+        }
         crate::telemetry::time_postgres(
             "migrate",
             sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
@@ -147,8 +163,96 @@ fn migration_sql(version: i64) -> Vec<String> {
             ));
             statements
         }
+        // Tokens only; a hit's text is rebuilt from `view`. The GIN index follows the fill.
+        4 => vec!["ALTER TABLE sessions ADD COLUMN search_document TSVECTOR".into()],
         _ => Vec::new(),
     }
+}
+
+/// Fill `search_document` for every stored session, in batches so a large table is not
+/// read at once.
+async fn reindex_all(transaction: &mut sqlx::PgConnection) -> Result<(), String> {
+    let mut after = (String::new(), String::new());
+    loop {
+        let rows = sqlx::query(
+            "SELECT org_id, session_id, view FROM sessions
+             WHERE (org_id, session_id) > ($1, $2)
+             ORDER BY org_id, session_id
+             LIMIT $3",
+        )
+        .bind(&after.0)
+        .bind(&after.1)
+        .bind(REINDEX_BATCH)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|err| err.to_string())?;
+        let Some(last) = rows.last() else {
+            return Ok(());
+        };
+        after = (
+            last.try_get("org_id").map_err(|err| err.to_string())?,
+            last.try_get("session_id").map_err(|err| err.to_string())?,
+        );
+        for row in &rows {
+            let org_id: String = row.try_get("org_id").map_err(|err| err.to_string())?;
+            let session_id: String = row.try_get("session_id").map_err(|err| err.to_string())?;
+            let view: String = row.try_get("view").map_err(|err| err.to_string())?;
+            let view: SessionView = serde_json::from_str(&view).unwrap_or_default();
+            sqlx::query(
+                "UPDATE sessions SET search_document = to_tsvector('english', $3)
+                 WHERE org_id = $1 AND session_id = $2",
+            )
+            .bind(&org_id)
+            .bind(&session_id)
+            .bind(crate::search::index_text(&view))
+            .execute(&mut *transaction)
+            .await
+            .map_err(|err| err.to_string())?;
+        }
+    }
+}
+
+/// Sessions in `org_id` the caller may see that match any of `terms`, best first.
+pub(crate) async fn search(
+    pool: &PgPool,
+    org_id: &str,
+    terms: &[String],
+    filters: &db::SessionSearch,
+    limit: usize,
+) -> Result<Vec<StoredSession>, String> {
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = schema::render(
+        &format!(
+            "SELECT {columns}, view
+             FROM sessions, to_tsquery('english', ?1) query
+             WHERE sessions.org_id = ?2 AND search_document @@ query {filters}
+             ORDER BY ts_rank_cd(search_document, query) DESC
+             LIMIT ?10",
+            columns = schema::SESSION_COLUMNS,
+            filters = schema::SESSION_SEARCH_FILTERS,
+        ),
+        Dialect::Postgres,
+    );
+    let rows = crate::telemetry::time_postgres(
+        "session_search",
+        sqlx::query(&sql)
+            .bind(crate::search::tsquery(terms))
+            .bind(org_id)
+            .bind(&filters.user_id)
+            .bind(&filters.project_id)
+            .bind(&filters.harness)
+            .bind(&filters.model)
+            .bind(&filters.owner)
+            .bind(&filters.from)
+            .bind(&filters.to)
+            .bind(limit as i64)
+            .fetch_all(pool),
+    )
+    .await
+    .map_err(|err| format!("failed to search sessions: {err}"))?;
+    rows.iter().map(stored_from_row).collect()
 }
 
 pub(crate) async fn check(pool: &PgPool) -> Result<(), String> {
@@ -210,6 +314,7 @@ pub(crate) async fn upsert(
             .bind(&incoming.cwd)
             .bind(&incoming.git_remote)
             .bind(&incoming.git_root)
+            .bind(&write.search_text)
             .execute(pool),
     )
     .await
@@ -253,18 +358,19 @@ pub(crate) async fn get(
     )
     .await
     .map_err(|err| format!("failed to read session: {err}"))?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
+    row.as_ref().map(stored_from_row).transpose()
+}
+
+fn stored_from_row(row: &PgRow) -> Result<StoredSession, String> {
     let view = row
         .try_get::<String, _>("view")
         .ok()
         .and_then(|raw| serde_json::from_str::<SessionView>(&raw).ok())
         .unwrap_or_default();
-    Ok(Some(StoredSession {
-        session: record_from_row(&row)?,
+    Ok(StoredSession {
+        session: record_from_row(row)?,
         view,
-    }))
+    })
 }
 
 pub(crate) async fn contributor_counts(pool: &PgPool) -> Result<Vec<i64>, String> {
@@ -716,6 +822,176 @@ mod tests {
             .execute(&pool)
             .await
             .expect("cleanup");
+    }
+
+    fn chat(prompt: &str, reply: &str) -> String {
+        let user = serde_json::json!({
+            "type": "user",
+            "message": {"role": "user", "content": prompt},
+            "timestamp": "2026-10-07T18:00:00.000Z",
+        });
+        let assistant = serde_json::json!({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]},
+            "timestamp": "2026-10-07T18:01:00.000Z",
+        });
+        format!("{user}\n{assistant}")
+    }
+
+    fn session(id: &str, content: String, project_id: Option<&str>) -> IncomingSession {
+        IncomingSession {
+            thread_id: None,
+            session_id: Some(id.into()),
+            content,
+            trajectory: None,
+            hook_event: None,
+            timestamp: None,
+            conversation: None,
+            transcript_text: None,
+            harness: Some("cursor".into()),
+            harness_version: None,
+            model: None,
+            model_version: None,
+            compaction_summary: None,
+            project_id: project_id.map(str::to_string),
+            cwd: None,
+            git_remote: None,
+            git_root: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn search_finds_sessions_by_their_text() {
+        let Some(url) = database_url() else {
+            return;
+        };
+        let pool = connect(&url).await.expect("connect");
+        let org = format!("pg-search-{}", uuid_ish());
+        let reply = "We dropped Redis; the TTLs drifted.";
+        let cache = session("cache", chat("why is the cache slow", reply), None);
+        let hidden = session("hidden", chat("redis again", reply), Some("missing"));
+        let login = session("login", chat("fix the login", "Fixed the check."), None);
+        upsert(&pool, &org, "u", &cache).await.expect("cache");
+        upsert(&pool, &org, "u", &hidden).await.expect("hidden");
+        upsert(&pool, &org, "u", &login).await.expect("login");
+
+        let terms = crate::search::terms("redis ttls");
+        let mine = db::SessionSearch {
+            user_id: "u".into(),
+            ..Default::default()
+        };
+        let found = search(&pool, &org, &terms, &mine, 5).await.expect("search");
+        assert_eq!(ids(&found), ["cache"]);
+        let every_filter = db::SessionSearch {
+            user_id: "u".into(),
+            project_id: Some("__unassigned__".into()),
+            harness: Some("cursor".into()),
+            model: None,
+            owner: Some("u".into()),
+            from: Some("2000-01-01T00:00:00.000Z".into()),
+            to: Some("2999-01-01T00:00:00.000Z".into()),
+        };
+        let found = search(&pool, &org, &terms, &every_filter, 5)
+            .await
+            .expect("filtered");
+        assert_eq!(ids(&found), ["cache"]);
+        let other_harness = db::SessionSearch {
+            harness: Some("codex".into()),
+            ..every_filter
+        };
+        let found = search(&pool, &org, &terms, &other_harness, 5)
+            .await
+            .expect("other harness");
+        assert!(found.is_empty());
+        let found = search(&pool, "someone-else", &terms, &mine, 5)
+            .await
+            .expect("other org");
+        assert!(found.is_empty());
+
+        let rewrite = session("cache", chat("why is the cache slow", "LRU size."), None);
+        upsert(&pool, &org, "u", &rewrite).await.expect("rewrite");
+        let found = search(&pool, &org, &terms, &mine, 5).await.expect("after");
+        assert!(found.is_empty());
+
+        sqlx::query("DELETE FROM sessions WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .expect("cleanup");
+    }
+
+    fn ids(found: &[StoredSession]) -> Vec<&str> {
+        found
+            .iter()
+            .map(|stored| stored.session.session_id.as_str())
+            .collect()
+    }
+
+    /// Needs a server where this user may create databases; it builds a version 3 schema.
+    #[tokio::test]
+    async fn migration_4_indexes_sessions_already_stored() {
+        let Some(url) = database_url() else {
+            return;
+        };
+        let admin = PgPool::connect(&url).await.expect("admin");
+        let name = format!("cadri_mig_{}", uuid_ish().replace('-', "_"));
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .expect("create database");
+        let base = url.rsplit_once('/').map(|(base, _)| base).unwrap_or(&url);
+        let fresh = PgPool::connect(&format!("{base}/{name}"))
+            .await
+            .expect("fresh");
+        sqlx::query("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
+            .execute(&fresh)
+            .await
+            .expect("migrations table");
+        for version in 1..=3 {
+            for statement in migration_sql(version) {
+                sqlx::query(&statement)
+                    .execute(&fresh)
+                    .await
+                    .expect("old migration");
+            }
+            sqlx::query("INSERT INTO schema_migrations VALUES ($1, 'then')")
+                .bind(version as i32)
+                .execute(&fresh)
+                .await
+                .expect("record");
+        }
+        let view = db::session_write(&session(
+            "kept",
+            chat("deploy day", "The freeze is tied to the release cut."),
+            None,
+        ))
+        .view_json;
+        sqlx::query(
+            "INSERT INTO sessions (org_id, session_id, created_at, updated_at, user_id, view)
+             VALUES ('org', 'kept', 'then', 'then', 'u', $1)",
+        )
+        .bind(view)
+        .execute(&fresh)
+        .await
+        .expect("old session");
+
+        migrate(&fresh).await.expect("migrate");
+        schema::check_postgres(&fresh).await.expect("schema");
+        let terms = crate::search::terms("freeze");
+        let mine = db::SessionSearch {
+            user_id: "u".into(),
+            ..Default::default()
+        };
+        let found = search(&fresh, "org", &terms, &mine, 5)
+            .await
+            .expect("search");
+        assert_eq!(ids(&found), ["kept"]);
+
+        fresh.close().await;
+        sqlx::query(&format!("DROP DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .expect("drop database");
     }
 
     fn uuid_ish() -> String {

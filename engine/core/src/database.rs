@@ -103,6 +103,23 @@ impl Database {
         }
     }
 
+    pub(crate) async fn search_sessions(
+        &self,
+        org_id: &str,
+        terms: &[String],
+        filters: &db::SessionSearch,
+        limit: usize,
+    ) -> Result<Vec<db::StoredSession>, String> {
+        match &self.kind {
+            Kind::Sqlite(connection) => {
+                let connection = lock(connection)?;
+                db::search(&connection, org_id, terms, filters, limit)
+                    .map_err(|err| err.to_string())
+            }
+            Kind::Postgres(pool) => pg::search(pool, org_id, terms, filters, limit).await,
+        }
+    }
+
     pub(crate) async fn contributor_counts(&self) -> Result<Vec<i64>, String> {
         match &self.kind {
             Kind::Sqlite(connection) => {

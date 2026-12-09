@@ -82,6 +82,7 @@ fn assemble_db(
         )
         .route("/api/sessions", get(list_sessions).post(post_session))
         .route("/api/sessions/{session_id}", get(get_session))
+        .route("/api/search/sessions", get(search_sessions))
         // Plugins released before the sessions rename still call these paths.
         .route("/api/transcripts", get(list_sessions).post(post_session))
         .route("/api/transcripts/{session_id}", get(get_session))
@@ -1030,6 +1031,85 @@ async fn get_session(
         canvases: stored.view.canvases,
         memory_commits,
     }))
+}
+
+/// `q` plus the session list's filters. `project_id=__unassigned__` means no project;
+/// `from` and `to` are RFC 3339 and bound when the session started, `[from, to)`.
+#[derive(Debug, Deserialize)]
+struct SessionSearchQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+    project_id: Option<String>,
+    harness: Option<String>,
+    model: Option<String>,
+    user_id: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+/// One matching session: its metadata and its text, whole or cut to the best window.
+#[derive(Serialize)]
+struct SessionHit {
+    #[serde(flatten)]
+    session: SessionRecord,
+    text: String,
+    truncated: bool,
+}
+
+const SEARCH_LIMIT: usize = 3;
+const SEARCH_MAX_LIMIT: usize = 10;
+
+async fn search_sessions(
+    State(state): State<AppState>,
+    Extension(identity): Extension<Identity>,
+    query: Result<Query<SessionSearchQuery>, QueryRejection>,
+) -> Result<Json<Vec<SessionHit>>, ApiError> {
+    let Query(query) = query?;
+    let terms = crate::search::terms(query.q.as_deref().unwrap_or(""));
+    if terms.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "q is required"));
+    }
+    let limit = query
+        .limit
+        .unwrap_or(SEARCH_LIMIT)
+        .clamp(1, SEARCH_MAX_LIMIT);
+    let filter = |value: Option<String>| value.filter(|value| !value.is_empty());
+    let time = |name: &str, value: Option<String>| match filter(value) {
+        None => Ok(None),
+        Some(value) => db::normalize_time(&value).map(Some).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("{name} must be an RFC 3339 time"),
+            )
+        }),
+    };
+    let filters = db::SessionSearch {
+        user_id: identity.user_id.clone(),
+        project_id: filter(query.project_id),
+        harness: filter(query.harness),
+        model: filter(query.model),
+        owner: filter(query.user_id),
+        from: time("from", query.from)?,
+        to: time("to", query.to)?,
+    };
+    let found = state
+        .db
+        .search_sessions(&identity.org_id, &terms, &filters, limit)
+        .await
+        .map_err(database_error)?;
+    let hits = found
+        .into_iter()
+        .map(|stored| {
+            let (text, truncated) =
+                crate::search::window(&crate::search::document(&stored.view), &terms);
+            SessionHit {
+                session: stored.session,
+                text,
+                truncated,
+            }
+        })
+        .collect();
+    Ok(Json(hits))
 }
 
 async fn get_memory_commit(

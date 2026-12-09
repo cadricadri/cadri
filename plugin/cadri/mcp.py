@@ -11,6 +11,7 @@ import sys
 import time
 
 from . import auth
+from . import sessions
 from . import telemetry
 from .memory import books as bk
 from .memory import context, recall
@@ -41,6 +42,16 @@ def search_text(session_id: str | None, harness: str | None, prompt: str | None,
     return body + (f"\n\n{reminder}" if reminder else "")
 
 
+def query_text(session_id: str | None, harness: str | None, query: str, url: str | None = None) -> str:
+    """A few memory lines and past sessions for words the agent chose, scoped to the session's project."""
+    cwd = None
+    if session_id:
+        data = Session(harness or "cursor", session_id).load()
+        if isinstance(data.get("cwd"), str):
+            cwd = data["cwd"]
+    return sessions.render_search(url or auth.server_url(), query, cwd=cwd)
+
+
 def handle(message: dict) -> dict | None:
     method = message.get("method")
     if method == "notifications/initialized" or message.get("id") is None and method and method.startswith("notifications/"):
@@ -62,12 +73,16 @@ def handle(message: dict) -> dict | None:
             return _error(identity, f"unknown tool {params.get('name')}")
         arguments = params.get("arguments") or {}
         started = time.perf_counter()
+        query = _str(arguments.get("query"))
         try:
-            text = search_text(
-                _str(arguments.get("session")),
-                _str(arguments.get("harness")),
-                _str(arguments.get("prompt")),
-            )
+            if query:
+                text = query_text(_str(arguments.get("session")), _str(arguments.get("harness")), query)
+            else:
+                text = search_text(
+                    _str(arguments.get("session")),
+                    _str(arguments.get("harness")),
+                    _str(arguments.get("prompt")),
+                )
         finally:
             telemetry.report("mcp_cadri_search", time.perf_counter() - started)
         return _result(identity, {"content": [{"type": "text", "text": text}], "isError": False})
@@ -99,7 +114,10 @@ def _tool() -> dict:
         "description": (
             "Search Cadri memory for the current prompt and return the matching lines. "
             "Call this before other work when the prompt says Cadri remembered something, "
-            "so the user sees the search. Pass the session and harness from that prompt."
+            "so the user sees the search. Pass the session and harness from that prompt. "
+            "Pass `query` instead to look up what happened before (why something was decided, "
+            "how a past failure was fixed): it returns a few memory lines and a few past team "
+            "sessions that mention those words."
         ),
         "inputSchema": {
             "type": "object",
@@ -107,6 +125,10 @@ def _tool() -> dict:
                 "session": {"type": "string", "description": "The agent session id from the prompt."},
                 "harness": {"type": "string", "description": "The harness name from the prompt, such as cursor or claude."},
                 "prompt": {"type": "string", "description": "Search this text instead of the session's latest prompt."},
+                "query": {
+                    "type": "string",
+                    "description": "Distinctive words to look up in memory and in past sessions, such as a component, an error, or a decision.",
+                },
             },
         },
     }

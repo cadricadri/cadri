@@ -102,8 +102,7 @@ class InitTests(InitHarness, BooksTestCase):
         self.assertIn("hello from the session", out)
         code, _out, err = self.cadri("show", "missing-thread")
         self.assertEqual(code, 1)
-        self.assertIn("no local session missing-thread", err)
-        self.assertIn("cadri discover", err)
+        self.assertIn("no session missing-thread on this machine or on the server", err)
 
     def test_uninstall_removes_the_hooks_init_wrote(self):
         self.assertEqual(self.init()[0], 0)

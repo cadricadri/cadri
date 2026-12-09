@@ -11,6 +11,7 @@ mod database;
 mod error;
 mod pg;
 pub mod schema;
+mod search;
 mod telemetry;
 
 pub use database::Database;

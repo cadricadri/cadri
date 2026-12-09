@@ -20,11 +20,13 @@ pub enum Dialect {
     Postgres,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Text,
     Int,
     Bool,
+    /// Postgres `tsvector`. SQLite has no such column; it keeps its search index in FTS5.
+    Search,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +47,8 @@ struct Column {
 struct Index {
     name: &'static str,
     columns: &'static str,
+    /// A Postgres GIN index over a `Search` column. SQLite skips it.
+    gin: bool,
 }
 
 pub struct Table {
@@ -149,10 +153,11 @@ pub static SESSIONS_V1: Table = Table {
     indexes: &[Index {
         name: "sessions_org_updated",
         columns: "org_id, updated_at DESC",
+        gin: false,
     }],
 };
 
-/// Current sessions shape (v1 + project/cwd columns from migration 3).
+/// Current sessions shape (v1 + project/cwd columns from migration 3, search from 4).
 pub static SESSIONS: Table = Table {
     name: "sessions",
     columns: &[
@@ -182,16 +187,29 @@ pub static SESSIONS: Table = Table {
         text("cwd"),
         text("git_remote"),
         text("git_root"),
+        Column {
+            name: "search_document",
+            kind: Kind::Search,
+            required: false,
+            default: None,
+        },
     ],
     primary_key: &["org_id", "session_id"],
     indexes: &[
         Index {
             name: "sessions_org_updated",
             columns: "org_id, updated_at DESC",
+            gin: false,
         },
         Index {
             name: "sessions_org_project",
             columns: "org_id, project_id",
+            gin: false,
+        },
+        Index {
+            name: "sessions_search",
+            columns: "search_document",
+            gin: true,
         },
     ],
 };
@@ -212,6 +230,7 @@ pub static PROJECTS: Table = Table {
     indexes: &[Index {
         name: "projects_org_updated",
         columns: "org_id, updated_at DESC",
+        gin: false,
     }],
 };
 
@@ -228,6 +247,7 @@ pub static PROJECT_MEMBERS: Table = Table {
     indexes: &[Index {
         name: "project_members_user",
         columns: "org_id, user_id",
+        gin: false,
     }],
 };
 
@@ -245,6 +265,7 @@ pub static BILLING: Table = Table {
     indexes: &[Index {
         name: "billing_customer",
         columns: "stripe_customer_id",
+        gin: false,
     }],
 };
 
@@ -281,7 +302,22 @@ fn type_name(kind: Kind, dialect: Dialect) -> &'static str {
         (Kind::Int, Dialect::Postgres) => "BIGINT",
         (Kind::Bool, Dialect::Sqlite) => "INTEGER",
         (Kind::Bool, Dialect::Postgres) => "BOOLEAN",
+        (Kind::Search, _) => "TSVECTOR",
     }
+}
+
+fn columns(table: &Table, dialect: Dialect) -> impl Iterator<Item = &Column> {
+    table
+        .columns
+        .iter()
+        .filter(move |column| column.kind != Kind::Search || dialect == Dialect::Postgres)
+}
+
+fn indexes(table: &Table, dialect: Dialect) -> impl Iterator<Item = &Index> {
+    table
+        .indexes
+        .iter()
+        .filter(move |index| !index.gin || dialect == Dialect::Postgres)
 }
 
 fn default_sql(default: DefaultValue, dialect: Dialect) -> &'static str {
@@ -318,9 +354,7 @@ pub fn sqlite_column_clause(table: &Table, name: &str) -> String {
 
 pub fn create_statements(table: &Table, dialect: Dialect, if_missing: bool) -> Vec<String> {
     let if_not = if if_missing { " IF NOT EXISTS" } else { "" };
-    let columns = table
-        .columns
-        .iter()
+    let columns = columns(table, dialect)
         .map(|column| column_sql(column, dialect))
         .collect::<Vec<_>>()
         .join(",\n    ");
@@ -329,18 +363,17 @@ pub fn create_statements(table: &Table, dialect: Dialect, if_missing: bool) -> V
         "CREATE TABLE{if_not} {} (\n    {columns},\n    PRIMARY KEY ({primary_key})\n)",
         table.name
     )];
-    statements.extend(index_statements(table, if_missing));
+    statements.extend(index_statements(table, dialect, if_missing));
     statements
 }
 
-pub(crate) fn index_statements(table: &Table, if_missing: bool) -> Vec<String> {
+pub(crate) fn index_statements(table: &Table, dialect: Dialect, if_missing: bool) -> Vec<String> {
     let if_not = if if_missing { " IF NOT EXISTS" } else { "" };
-    table
-        .indexes
-        .iter()
+    indexes(table, dialect)
         .map(|index| {
+            let using = if index.gin { " USING GIN" } else { "" };
             format!(
-                "CREATE INDEX{if_not} {} ON {} ({})",
+                "CREATE INDEX{if_not} {} ON {}{using} ({})",
                 index.name, table.name, index.columns
             )
         })
@@ -387,7 +420,7 @@ pub(crate) const SESSION_COLUMNS: &str = "session_id, hook_event, created_at, up
 /// One upsert for both dialects. `?8` is the uploaded model, `?18` is the model
 /// parsed from the transcript. A blank later upload must not wipe the harness,
 /// the user, or a model already stored. Project fields coalesce so a later upload
-/// without them keeps the binding.
+/// without them keeps the binding. On Postgres `?27` is the search text.
 const SESSION_UPSERT: &str = "
 INSERT INTO sessions (
     org_id, session_id, hook_event, created_at, updated_at,
@@ -395,14 +428,14 @@ INSERT INTO sessions (
     client_timestamp, preview, bytes, view,
     prompt, started_at, ended_at, user_turns, assistant_turns,
     tool_calls, tool_counts, has_writes,
-    project_id, cwd, git_remote, git_root
+    project_id, cwd, git_remote, git_root{search_column}
 ) VALUES (
     ?1, ?2, ?3, ?4, ?4,
     ?5, ?6, ?7, COALESCE(?8, ?18), ?9,
     ?10, ?11, ?12, ?13,
     ?14, ?15, ?16, ?17, ?19,
     ?20, ?21, ?22,
-    ?23, ?24, ?25, ?26
+    ?23, ?24, ?25, ?26{search_value}
 )
 ON CONFLICT (org_id, session_id) DO UPDATE SET
     hook_event = COALESCE(EXCLUDED.hook_event, sessions.hook_event),
@@ -427,12 +460,52 @@ ON CONFLICT (org_id, session_id) DO UPDATE SET
     project_id = COALESCE(EXCLUDED.project_id, sessions.project_id),
     cwd = COALESCE(EXCLUDED.cwd, sessions.cwd),
     git_remote = COALESCE(EXCLUDED.git_remote, sessions.git_remote),
-    git_root = COALESCE(EXCLUDED.git_root, sessions.git_root)
+    git_root = COALESCE(EXCLUDED.git_root, sessions.git_root){search_update}
 ";
 
 pub(crate) fn session_upsert(dialect: Dialect) -> String {
-    render(SESSION_UPSERT, dialect)
+    let (column, value, update) = match dialect {
+        Dialect::Sqlite => ("", "", ""),
+        Dialect::Postgres => (
+            ", search_document",
+            ", to_tsvector('english', ?27)",
+            ",\n    search_document = EXCLUDED.search_document",
+        ),
+    };
+    let sql = SESSION_UPSERT
+        .replace("{search_column}", column)
+        .replace("{search_value}", value)
+        .replace("{search_update}", update);
+    render(&sql, dialect)
 }
+
+/// The session list's filters plus visibility, appended to a search query in either
+/// dialect. `?3` is the caller, `?4` project (`__unassigned__` for none, as in the web
+/// UI), `?5` harness, `?6` model, `?7` session owner, `?8`..`?9` a `[from, to)` range on
+/// when the session started. A null filter matches everything. Visibility must agree
+/// with `projects::session_visible`.
+pub(crate) const SESSION_SEARCH_FILTERS: &str = "
+  AND (
+    (COALESCE(sessions.project_id, '') = '' AND sessions.user_id = ?3)
+    OR EXISTS (
+      SELECT 1 FROM projects
+      WHERE projects.org_id = sessions.org_id
+        AND projects.project_id = sessions.project_id
+        AND (projects.visibility = 'team'
+             OR projects.created_by = ?3
+             OR EXISTS (
+               SELECT 1 FROM project_members members
+               WHERE members.org_id = projects.org_id
+                 AND members.project_id = projects.project_id
+                 AND members.user_id = ?3))))
+  AND (?4 IS NULL
+       OR (?4 = '__unassigned__' AND COALESCE(sessions.project_id, '') = '')
+       OR sessions.project_id = ?4)
+  AND (?5 IS NULL OR sessions.harness = ?5)
+  AND (?6 IS NULL OR sessions.model = ?6)
+  AND (?7 IS NULL OR sessions.user_id = ?7)
+  AND (?8 IS NULL OR COALESCE(sessions.started_at, sessions.created_at) >= ?8)
+  AND (?9 IS NULL OR COALESCE(sessions.started_at, sessions.created_at) < ?9)";
 
 pub(crate) fn session_list(dialect: Dialect) -> String {
     render(
@@ -560,7 +633,7 @@ pub fn check_sqlite(connection: &Connection, table: &Table) -> Result<(), String
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| err.to_string())?;
     compare(table, Dialect::Sqlite, &live)?;
-    for index in table.indexes {
+    for index in indexes(table, Dialect::Sqlite) {
         let found: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
@@ -624,7 +697,7 @@ pub(crate) async fn check_postgres(pool: &sqlx::PgPool) -> Result<(), String> {
             }
         }
         compare(table, Dialect::Postgres, &live)?;
-        for index in table.indexes {
+        for index in indexes(table, Dialect::Postgres) {
             let found: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM pg_indexes
                  WHERE schemaname = 'public' AND indexname = $1",
@@ -645,12 +718,9 @@ fn compare(table: &Table, dialect: Dialect, live: &[LiveColumn]) -> Result<(), S
     if live.is_empty() {
         return Err(format!("table {} does not exist", table.name));
     }
-    let mut missing: Vec<&str> = table.columns.iter().map(|column| column.name).collect();
+    let mut missing: Vec<&str> = columns(table, dialect).map(|column| column.name).collect();
     for column in live {
-        let Some(expected) = table
-            .columns
-            .iter()
-            .find(|expected| expected.name == column.name)
+        let Some(expected) = columns(table, dialect).find(|expected| expected.name == column.name)
         else {
             return Err(format!(
                 "{} has unexpected column {}",
@@ -723,11 +793,26 @@ mod tests {
     #[test]
     fn both_dialects_run_the_same_session_upsert() {
         let sqlite = session_upsert(Dialect::Sqlite);
-        assert_eq!(
-            render(&sqlite, Dialect::Postgres),
-            session_upsert(Dialect::Postgres)
-        );
+        let postgres = session_upsert(Dialect::Postgres);
         assert!(sqlite.contains("COALESCE(?8, sessions.model, ?18)"));
+        assert!(!sqlite.contains("search_document"));
+        assert_eq!(
+            postgres
+                .replace(", search_document", "")
+                .replace(", to_tsvector('english', $27)", "")
+                .replace(",\n    search_document = EXCLUDED.search_document", ""),
+            render(&sqlite, Dialect::Postgres)
+        );
+    }
+
+    #[test]
+    fn search_column_and_index_are_postgres_only() {
+        let sqlite = create_statements(&SESSIONS, Dialect::Sqlite, false).join("\n");
+        let postgres = create_statements(&SESSIONS, Dialect::Postgres, false).join("\n");
+        assert!(!sqlite.contains("search"));
+        assert!(postgres.contains("search_document TSVECTOR"));
+        assert!(postgres
+            .contains("CREATE INDEX sessions_search ON sessions USING GIN (search_document)"));
     }
 
     #[test]

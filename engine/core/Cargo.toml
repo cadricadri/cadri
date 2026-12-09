@@ -12,6 +12,8 @@ name = "cadri-engine"
 path = "src/main.rs"
 
 [dependencies]
+aho-corasick = "1"
+rust-stemmers = "1"
 aws-config = "1"
 aws-sdk-s3 = "1"
 aws-sdk-sts = "1"

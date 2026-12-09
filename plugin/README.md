@@ -82,8 +82,10 @@ cadri update [--apply]   # download the latest release, or only refresh harness 
 cadri uninstall
 cadri discover [--json] [--days 30] [--limit 50]
 cadri discover --seed [--json] [--days 60] [--limit 100]   # smaller of the day window and the recency cap; --json includes which git repo to brief
-cadri show <thread_id>
+cadri show <thread_id>                    # this machine first, then the server (shared teammates' sessions)
 cadri memory context [--harness claude]   # what session start gives the agent
+cadri memory search --query "<words>" [--all-projects]   # a few memory lines and past sessions
+cadri memory session <thread_id>          # same as show, under the allowlisted `cadri memory`
 cadri memory status                       # sign-in, books, pending edits, repairs
 cadri memory sync [--scope team|personal|all]
 cadri memory push [-m "message"] [--human] [--continue | --abort]

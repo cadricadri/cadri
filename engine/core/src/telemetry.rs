@@ -37,6 +37,7 @@ const POSTGRES_BUCKETS: &[f64] = &[
 const POSTGRES_OPS: &[&str] = &[
     "session_upsert",
     "session_read",
+    "session_search",
     "contributors",
     "check",
     "migrate",

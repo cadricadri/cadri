@@ -1923,3 +1923,255 @@ async fn no_cors_headers_are_sent() {
     .await;
     assert!(headers.get("access-control-allow-origin").is_none());
 }
+
+fn chat(prompt: &str, reply: &str) -> String {
+    let user = json!({
+        "type": "user",
+        "message": {"role": "user", "content": prompt},
+        "timestamp": "2026-10-07T18:00:00.000Z",
+    });
+    let assistant = json!({
+        "type": "assistant",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]},
+        "timestamp": "2026-10-07T18:01:00.000Z",
+    });
+    format!("{user}\n{assistant}")
+}
+
+async fn upload(
+    app: &Router,
+    session_id: &str,
+    content: &str,
+    project_id: Option<&str>,
+    headers: &[(&str, &str)],
+) {
+    let mut body = json!({ "session_id": session_id, "content": content });
+    if let Some(project_id) = project_id {
+        body["project_id"] = json!(project_id);
+    }
+    let (status, _, stored) = send(app, post_json("/api/sessions", &body, headers)).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+}
+
+fn hit_ids(body: &Value) -> Vec<String> {
+    body.as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["session_id"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+async fn session_search_returns_whole_short_transcripts() {
+    let app = app(Arc::new(NoAuth));
+    upload(
+        &app,
+        "sess-cache",
+        &chat(
+            "why is the cache slow",
+            "We dropped Redis because the TTLs drifted.",
+        ),
+        None,
+        &[],
+    )
+    .await;
+    upload(
+        &app,
+        "sess-login",
+        &chat("fix the login", "Fixed the session check."),
+        None,
+        &[],
+    )
+    .await;
+
+    let (status, _, body) =
+        send(&app, get_request("/api/search/sessions?q=redis%20ttl", &[])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(hit_ids(&body), vec!["sess-cache".to_string()]);
+    let hit = &body[0];
+    assert_eq!(
+        hit["text"],
+        "[user]\nwhy is the cache slow\n\n[assistant]\nWe dropped Redis because the TTLs drifted."
+    );
+    assert_eq!(hit["truncated"], false);
+    assert_eq!(hit["prompt"], "why is the cache slow");
+
+    // A later upload of the same session replaces its document.
+    upload(
+        &app,
+        "sess-cache",
+        &chat("why is the cache slow", "It was the LRU size."),
+        None,
+        &[],
+    )
+    .await;
+    let (_, _, body) = send(&app, get_request("/api/search/sessions?q=redis", &[])).await;
+    assert!(hit_ids(&body).is_empty(), "{body}");
+    let (_, _, body) = send(&app, get_request("/api/search/sessions?q=lru", &[])).await;
+    assert_eq!(hit_ids(&body), vec!["sess-cache".to_string()]);
+
+    let (status, _, body) = send(&app, get_request("/api/search/sessions?q=%3F%3F", &[])).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn session_search_cuts_long_transcripts_to_the_matches() {
+    let app = app(Arc::new(NoAuth));
+    let filler = "nothing to see here\n".repeat(1_000);
+    let reply = format!("{filler}the deploy freeze is tied to the release cut\n{filler}");
+    upload(
+        &app,
+        "sess-long",
+        &chat("when do we deploy", &reply),
+        None,
+        &[],
+    )
+    .await;
+    let (status, _, body) = send(&app, get_request("/api/search/sessions?q=freeze", &[])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body[0]["text"].as_str().unwrap();
+    assert_eq!(body[0]["truncated"], true);
+    assert!(
+        text.contains("the deploy freeze is tied to the release cut"),
+        "{text}"
+    );
+    assert!(text.len() < 8_100, "{}", text.len());
+}
+
+#[tokio::test]
+async fn session_search_follows_project_visibility() {
+    let app = app(Arc::new(OrgHeaderAuth));
+    let ada = [("x-test-org", "org-a"), ("x-test-user", "ada")];
+    let sam = [("x-test-org", "org-a"), ("x-test-user", "sam")];
+    let other_org = [("x-test-org", "org-b"), ("x-test-user", "eve")];
+    let team = create_team_project(&app, &ada).await;
+    let (_, _, private) = send(
+        &app,
+        post_json(
+            "/api/projects",
+            &json!({"name": "secret", "visibility": "private"}),
+            &ada,
+        ),
+    )
+    .await;
+    let private_id = private["project_id"].as_str().unwrap().to_string();
+    upload(
+        &app,
+        "sess-team",
+        &chat("rotate the webhook secret", "Rotated."),
+        Some(&team),
+        &ada,
+    )
+    .await;
+    upload(
+        &app,
+        "sess-private",
+        &chat("webhook retries", "Raised the limit."),
+        Some(&private_id),
+        &ada,
+    )
+    .await;
+    upload(
+        &app,
+        "sess-unbound",
+        &chat("webhook logs", "Read them."),
+        None,
+        &ada,
+    )
+    .await;
+
+    let search = "/api/search/sessions?q=webhook&limit=10";
+    let (_, _, body) = send(&app, get_request(search, &ada)).await;
+    let mut ids = hit_ids(&body);
+    ids.sort();
+    assert_eq!(ids, vec!["sess-private", "sess-team", "sess-unbound"]);
+
+    let (_, _, body) = send(&app, get_request(search, &sam)).await;
+    assert_eq!(hit_ids(&body), vec!["sess-team".to_string()]);
+
+    let (_, _, body) = send(&app, get_request(search, &other_org)).await;
+    assert!(hit_ids(&body).is_empty(), "{body}");
+
+    let scoped = format!("{search}&project_id={team}");
+    let (_, _, body) = send(&app, get_request(&scoped, &ada)).await;
+    assert_eq!(hit_ids(&body), vec!["sess-team".to_string()]);
+
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            &format!("/api/projects/{private_id}/members"),
+            &json!({"user_id": "sam", "role": "member"}),
+            &ada,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, body) = send(&app, get_request(search, &sam)).await;
+    let mut ids = hit_ids(&body);
+    ids.sort();
+    assert_eq!(ids, vec!["sess-private", "sess-team"]);
+}
+
+#[tokio::test]
+async fn session_search_takes_the_session_list_filters() {
+    let app = app(Arc::new(OrgHeaderAuth));
+    let ada = [("x-test-org", "org-a"), ("x-test-user", "ada")];
+    let sam = [("x-test-org", "org-a"), ("x-test-user", "sam")];
+    let team = create_team_project(&app, &ada).await;
+    let sessions = [
+        ("sess-cursor", "cursor", "gpt-5", &ada),
+        ("sess-claude", "claude_code", "opus", &ada),
+        ("sess-sam", "cursor", "gpt-5", &sam),
+    ];
+    for (session_id, harness, model, headers) in sessions {
+        let body = json!({
+            "session_id": session_id,
+            "content": chat("rotate the webhook secret", "Rotated."),
+            "harness": harness,
+            "model": model,
+            "project_id": team,
+        });
+        let (status, _, stored) = send(&app, post_json("/api/sessions", &body, headers)).await;
+        assert_eq!(status, StatusCode::OK, "{stored}");
+    }
+    upload(
+        &app,
+        "sess-unbound",
+        &chat("webhook logs", "Read them."),
+        None,
+        &ada,
+    )
+    .await;
+
+    let found = |query: &str| {
+        let app = app.clone();
+        let path = format!("/api/search/sessions?q=webhook&limit=10&{query}");
+        async move {
+            let (status, _, body) = send(&app, get_request(&path, &ada)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let mut ids = hit_ids(&body);
+            ids.sort();
+            ids
+        }
+    };
+    assert_eq!(found("harness=claude_code").await, ["sess-claude"]);
+    assert_eq!(found("model=gpt-5").await, ["sess-cursor", "sess-sam"]);
+    assert_eq!(found("user_id=sam").await, ["sess-sam"]);
+    assert_eq!(found("project_id=__unassigned__").await, ["sess-unbound"]);
+    assert_eq!(
+        found("harness=cursor&user_id=ada&project_id=").await,
+        ["sess-cursor"]
+    );
+    // The chat started 2026-10-07T18:00Z.
+    assert_eq!(found("from=2026-10-07T18:00:00Z").await.len(), 4);
+    assert!(found("from=2026-10-07T18:00:01Z").await.is_empty());
+    assert!(found("to=2026-10-07T18:00:00Z").await.is_empty());
+    assert_eq!(found("to=2026-10-07T20:00:00%2B01:00").await.len(), 4);
+
+    let (status, _, body) = send(
+        &app,
+        get_request("/api/search/sessions?q=webhook&from=yesterday", &ada),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
