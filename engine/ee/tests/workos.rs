@@ -1109,7 +1109,7 @@ async fn a_pending_invitation_blocks_a_personal_team() {
 }
 
 #[tokio::test]
-async fn an_invited_membership_replaces_an_empty_personal_team() {
+async fn a_second_membership_is_a_conflict() {
     let (app, mock) = setup().await;
     let cookie = no_org_cookie(&mock);
     let (status, _, me) = send(&app, get_with("/api/me", &[("cookie", &cookie)])).await;
@@ -1117,18 +1117,15 @@ async fn an_invited_membership_replaces_an_empty_personal_team() {
     assert_eq!(me["org_id"], "org_new_1");
     seed_membership(&mock, "org_1");
 
-    let (status, _, me) = send(&app, get_with("/api/me", &[("cookie", &cookie)])).await;
-    assert_eq!(status, StatusCode::OK, "{me}");
-    assert_eq!(me["org_id"], "org_1");
+    let (status, _, body) = send(&app, get_with("/api/me", &[("cookie", &cookie)])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body, json!({ "error": "multiple_organizations" }));
     let directory = mock.directory.lock().unwrap();
     assert!(directory
         .organizations
         .iter()
-        .all(|(id, _)| id != "org_new_1"));
-    assert!(directory
-        .memberships
-        .iter()
-        .all(|(_, org_id, _)| org_id != "org_new_1"));
+        .any(|(id, _)| id == "org_new_1"));
+    assert_eq!(directory.memberships.len(), 2);
 }
 
 #[tokio::test]

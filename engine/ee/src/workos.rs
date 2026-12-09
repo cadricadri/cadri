@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::stripe::StripeConfig;
 use axum::http::{HeaderMap, StatusCode};
@@ -19,7 +19,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{Acquire, Row};
+use sqlx::Acquire;
 
 pub const SESSION_COOKIE: &str = "cadri_session";
 const DEFAULT_API_BASE: &str = "https://api.workos.com";
@@ -155,16 +155,9 @@ struct WorkOsOrganization {
 
 #[derive(Deserialize)]
 struct WorkOsMembership {
-    #[serde(default)]
-    id: String,
     organization_id: String,
     #[serde(default)]
     status: String,
-}
-
-struct ActiveMembership {
-    id: String,
-    org_id: String,
 }
 
 #[derive(Deserialize)]
@@ -468,24 +461,15 @@ impl WorkOs {
         user_id: &str,
         preferred_name: Option<&str>,
     ) -> Result<String, ApiError> {
-        let (rows, more) = self.list_active(user_id).await.map_err(workos_call)?;
-        if more {
+        let (orgs, more) = self.list_active(user_id).await.map_err(workos_call)?;
+        if more || orgs.len() > 1 {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "multiple_organizations",
             ));
         }
-        if rows.len() > 1 {
-            if let Some(org_id) = self.collapse_memberships(user_id, &rows).await? {
-                return Ok(org_id);
-            }
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "multiple_organizations",
-            ));
-        }
-        if let Some(row) = rows.first() {
-            return Ok(row.org_id.clone());
+        if let Some(org_id) = orgs.into_iter().next() {
+            return Ok(org_id);
         }
         if self
             .has_pending_invitation(user_id)
@@ -495,7 +479,6 @@ impl WorkOs {
             return Err(ApiError::new(StatusCode::CONFLICT, "pending_invitation"));
         }
         let org = self.create_team(user_id, preferred_name).await?;
-        self.record_provisioned(&org.id, user_id).await;
         Ok(org.id)
     }
 
@@ -757,10 +740,7 @@ impl WorkOs {
         Ok((identity, session))
     }
 
-    async fn list_active(
-        &self,
-        user_id: &str,
-    ) -> Result<(Vec<ActiveMembership>, bool), WorkOsError> {
+    async fn list_active(&self, user_id: &str) -> Result<(Vec<String>, bool), WorkOsError> {
         let url = reqwest::Url::parse_with_params(
             &self.url("/user_management/organization_memberships"),
             [("user_id", user_id), ("limit", "10")],
@@ -778,18 +758,15 @@ impl WorkOs {
             .list_metadata
             .after
             .is_some_and(|cursor| !cursor.is_empty());
-        let mut rows: Vec<ActiveMembership> = page
+        let mut orgs: Vec<String> = page
             .data
             .into_iter()
             .filter(|membership| membership.status == "active")
-            .map(|membership| ActiveMembership {
-                id: membership.id,
-                org_id: membership.organization_id,
-            })
+            .map(|membership| membership.organization_id)
             .collect();
-        rows.sort_by(|left, right| left.org_id.cmp(&right.org_id));
-        rows.dedup_by(|left, right| left.org_id == right.org_id);
-        Ok((rows, more))
+        orgs.sort();
+        orgs.dedup();
+        Ok((orgs, more))
     }
 
     pub(crate) async fn set_stripe_customer(
@@ -967,195 +944,6 @@ impl WorkOs {
         Ok(page.data.iter().any(|invitation| {
             invitation.state == "pending" && invitation.email.eq_ignore_ascii_case(email)
         }))
-    }
-
-    /// Drops empty auto-created teams when the user also belongs to a real one, or when two
-    /// pods created two empty teams. Returns the one organization left, if exactly one remains.
-    async fn collapse_memberships(
-        &self,
-        user_id: &str,
-        rows: &[ActiveMembership],
-    ) -> Result<Option<String>, ApiError> {
-        let known = self.provisioned_for_user(user_id).await;
-        let known_ids: HashSet<&str> = known.iter().map(|(id, _)| id.as_str()).collect();
-        let external: Vec<&ActiveMembership> = rows
-            .iter()
-            .filter(|row| !known_ids.contains(row.org_id.as_str()))
-            .collect();
-        let auto: Vec<&ActiveMembership> = rows
-            .iter()
-            .filter(|row| known_ids.contains(row.org_id.as_str()))
-            .collect();
-        let mut drop_ids = Vec::new();
-        if external.len() == 1 {
-            for row in &auto {
-                if self.disposable(&row.org_id).await {
-                    drop_ids.push(row.org_id.clone());
-                }
-            }
-        } else if external.is_empty() && auto.len() > 1 {
-            let mut ranked: Vec<(&str, i64)> = auto
-                .iter()
-                .map(|row| {
-                    let created = known
-                        .iter()
-                        .find(|(id, _)| id == &row.org_id)
-                        .map(|(_, at)| *at)
-                        .unwrap_or(0);
-                    (row.org_id.as_str(), created)
-                })
-                .collect();
-            ranked.sort_by_key(|(_, created)| *created);
-            let keep = ranked.last().map(|(id, _)| *id);
-            for (id, _) in &ranked {
-                if Some(*id) != keep && self.disposable(id).await {
-                    drop_ids.push((*id).to_string());
-                }
-            }
-        }
-        if drop_ids.is_empty() {
-            return Ok(None);
-        }
-        for org_id in &drop_ids {
-            self.abandon_org(org_id, rows).await;
-        }
-        let (rows, more) = self.list_active(user_id).await.map_err(workos_call)?;
-        if more || rows.len() != 1 {
-            return Ok(None);
-        }
-        Ok(Some(rows.into_iter().next().expect("len is 1").org_id))
-    }
-
-    async fn disposable(&self, org_id: &str) -> bool {
-        let Ok(count) = self.active_member_count(org_id).await else {
-            return false;
-        };
-        count == 1 && !self.org_has_sessions(org_id).await
-    }
-
-    async fn org_has_sessions(&self, org_id: &str) -> bool {
-        let Some(db) = self.signups.get() else {
-            return true;
-        };
-        if let Some(sqlite) = db.sqlite_connection() {
-            let connection = sqlite
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            return connection
-                .query_row(
-                    "SELECT COUNT(*) FROM sessions WHERE org_id = ?1",
-                    [org_id],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map(|count| count > 0)
-                .unwrap_or(true);
-        }
-        let Some(pool) = db.pg_pool() else {
-            return true;
-        };
-        sqlx::query("SELECT COUNT(*) FROM sessions WHERE org_id = $1")
-            .bind(org_id)
-            .fetch_one(pool)
-            .await
-            .map(|row| row.try_get::<i64, _>(0).unwrap_or(1) > 0)
-            .unwrap_or(true)
-    }
-
-    async fn abandon_org(&self, org_id: &str, rows: &[ActiveMembership]) {
-        if let Some(row) = rows.iter().find(|row| row.org_id == org_id) {
-            if !row.id.is_empty() {
-                let _ = self.delete_membership(&row.id).await;
-            }
-        }
-        let _ = self.delete_organization(org_id).await;
-        self.forget_provisioned(org_id).await;
-    }
-
-    async fn record_provisioned(&self, org_id: &str, user_id: &str) {
-        let Some(db) = self.signups.get() else {
-            return;
-        };
-        let created = unix_now();
-        if let Some(sqlite) = db.sqlite_connection() {
-            let connection = sqlite
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let _ = connection.execute(
-                "INSERT OR IGNORE INTO provisioned_orgs (org_id, user_id, created_at) VALUES (?1, ?2, ?3)",
-                (org_id, user_id, created),
-            );
-            return;
-        }
-        let Some(pool) = db.pg_pool() else {
-            return;
-        };
-        let _ = sqlx::query(
-            "INSERT INTO provisioned_orgs (org_id, user_id, created_at) VALUES ($1, $2, $3) ON CONFLICT (org_id) DO NOTHING",
-        )
-        .bind(org_id)
-        .bind(user_id)
-        .bind(created)
-        .execute(pool)
-        .await;
-    }
-
-    async fn provisioned_for_user(&self, user_id: &str) -> Vec<(String, i64)> {
-        let Some(db) = self.signups.get() else {
-            return Vec::new();
-        };
-        if let Some(sqlite) = db.sqlite_connection() {
-            let connection = sqlite
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut statement = match connection
-                .prepare("SELECT org_id, created_at FROM provisioned_orgs WHERE user_id = ?1")
-            {
-                Ok(statement) => statement,
-                Err(_) => return Vec::new(),
-            };
-            let rows = statement.query_map([user_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            });
-            return match rows {
-                Ok(mapped) => mapped.filter_map(Result::ok).collect(),
-                Err(_) => Vec::new(),
-            };
-        }
-        let Some(pool) = db.pg_pool() else {
-            return Vec::new();
-        };
-        sqlx::query("SELECT org_id, created_at FROM provisioned_orgs WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|row| {
-                let id = row.try_get::<String, _>(0).ok()?;
-                let created = row.try_get::<i64, _>(1).ok()?;
-                Some((id, created))
-            })
-            .collect()
-    }
-
-    async fn forget_provisioned(&self, org_id: &str) {
-        let Some(db) = self.signups.get() else {
-            return;
-        };
-        if let Some(sqlite) = db.sqlite_connection() {
-            let connection = sqlite
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let _ = connection.execute("DELETE FROM provisioned_orgs WHERE org_id = ?1", [org_id]);
-            return;
-        }
-        let Some(pool) = db.pg_pool() else {
-            return;
-        };
-        let _ = sqlx::query("DELETE FROM provisioned_orgs WHERE org_id = $1")
-            .bind(org_id)
-            .execute(pool)
-            .await;
     }
 
     async fn send_invitation(
@@ -1553,13 +1341,6 @@ impl WorkOs {
                 cadri_core::log_during_request(format!("signup table setup failed: {err}"));
                 return;
             }
-            if let Err(err) = connection.execute_batch(&cadri_core::schema::sqlite_script(
-                &cadri_core::schema::PROVISIONED_ORGS,
-                true,
-            )) {
-                cadri_core::log_during_request(format!("provision table setup failed: {err}"));
-                return;
-            }
         }
         let _ = self.signups.set(db.clone());
     }
@@ -1733,13 +1514,6 @@ fn refresh_error(err: WorkOsError) -> ApiError {
         WorkOsError::Api(_) => ApiError::unauthorized(),
         WorkOsError::Unavailable => workos_unavailable(),
     }
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 fn nonempty(value: &Option<String>) -> Option<&str> {
