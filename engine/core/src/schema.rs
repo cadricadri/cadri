@@ -283,6 +283,24 @@ pub static SEEN_USERS: Table = Table {
     indexes: &[],
 };
 
+/// Organizations this engine created for a user. Postgres migration 5 created this
+/// table and has already been applied. Sign-in no longer reads it. Do not rewrite
+/// that migration; a new table is a later version.
+pub static PROVISIONED_ORGS: Table = Table {
+    name: "provisioned_orgs",
+    columns: &[
+        text_required("org_id"),
+        text_required("user_id"),
+        int_required("created_at"),
+    ],
+    primary_key: &["org_id"],
+    indexes: &[Index {
+        name: "provisioned_orgs_user",
+        columns: "user_id",
+        gin: false,
+    }],
+};
+
 /// Per-session memory file exposure. `shown` / `opened` are 0 or 1. Quiet files are
 /// those shown in enough sessions with no open across the org.
 pub static MEMORY_FILE_EVENTS: Table = Table {

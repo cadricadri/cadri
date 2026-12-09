@@ -12,7 +12,7 @@ use sqlx::{Connection, PgPool, Row};
 use crate::db::{self, IncomingSession, SessionFields, SessionRecord, SessionView, StoredSession};
 use crate::schema::{self, Dialect};
 
-pub(crate) const LATEST: i64 = 5;
+pub(crate) const LATEST: i64 = 6;
 
 /// Sessions read per batch when migration 4 fills `search_document`.
 const REINDEX_BATCH: i64 = 200;
@@ -165,7 +165,9 @@ fn migration_sql(version: i64) -> Vec<String> {
         }
         // Tokens only; a hit's text is rebuilt from `view`. The GIN index follows the fill.
         4 => vec!["ALTER TABLE sessions ADD COLUMN search_document TSVECTOR".into()],
-        5 => schema::create_statements(&schema::MEMORY_FILE_EVENTS, Dialect::Postgres, false),
+        // Shipped. Staging and production already recorded version 5 for this table.
+        5 => schema::create_statements(&schema::PROVISIONED_ORGS, Dialect::Postgres, false),
+        6 => schema::create_statements(&schema::MEMORY_FILE_EVENTS, Dialect::Postgres, false),
         _ => Vec::new(),
     }
 }
@@ -1076,6 +1078,75 @@ mod tests {
             .await
             .expect("search");
         assert_eq!(ids(&found), ["kept"]);
+
+        fresh.close().await;
+        sqlx::query(&format!("DROP DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .expect("drop database");
+    }
+
+    /// Staging and production recorded version 5 when it created `provisioned_orgs`.
+    /// Rewriting that migration left `memory_file_events` missing and the engine
+    /// crash-looping. Version 6 has to add the table on top of that database.
+    #[tokio::test]
+    async fn migration_6_adds_memory_file_events_after_shipped_version_5() {
+        let Some(url) = database_url() else {
+            return;
+        };
+        let admin = PgPool::connect(&url).await.expect("admin");
+        let name = format!("cadri_mig6_{}", uuid_ish().replace('-', "_"));
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .expect("create database");
+        let base = url.rsplit_once('/').map(|(base, _)| base).unwrap_or(&url);
+        let fresh = PgPool::connect(&format!("{base}/{name}"))
+            .await
+            .expect("fresh");
+        sqlx::query("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
+            .execute(&fresh)
+            .await
+            .expect("migrations table");
+        for version in 1..=5 {
+            for statement in migration_sql(version) {
+                sqlx::query(&statement)
+                    .execute(&fresh)
+                    .await
+                    .expect("shipped migration");
+            }
+            if version == 4 {
+                sqlx::query("CREATE INDEX sessions_search ON sessions USING GIN (search_document)")
+                    .execute(&fresh)
+                    .await
+                    .expect("search index");
+            }
+            sqlx::query("INSERT INTO schema_migrations VALUES ($1, 'then')")
+                .bind(version as i32)
+                .execute(&fresh)
+                .await
+                .expect("record");
+        }
+        let missing: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS (
+                 SELECT 1 FROM information_schema.tables
+                 WHERE table_schema = 'public' AND table_name = 'memory_file_events'
+             )",
+        )
+        .fetch_one(&fresh)
+        .await
+        .expect("table lookup");
+        assert!(
+            missing,
+            "version 5 must not already have memory_file_events"
+        );
+
+        migrate(&fresh).await.expect("migrate");
+        schema::check_postgres(&fresh).await.expect("schema");
+        sqlx::query("SELECT path FROM memory_file_events WHERE org_id = 'org'")
+            .fetch_optional(&fresh)
+            .await
+            .expect("memory_file_events is readable");
 
         fresh.close().await;
         sqlx::query(&format!("DROP DATABASE {name}"))
