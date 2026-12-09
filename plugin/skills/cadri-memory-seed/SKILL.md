@@ -27,8 +27,9 @@ Track this for yourself. The report in section 6 is what the user sees.
 - [ ] Tell the user
 - [ ] Choose the window and the repo
 - [ ] Read that repo and draft the portrait
+- [ ] Publish the repo portrait before reading sessions
 - [ ] Read every session
-- [ ] Write the portrait, then each session lesson, and push each before the next
+- [ ] Revise the portrait if sessions change it, then push each session lesson before the next
 - [ ] Report
 
 ## 1. Tell the user
@@ -57,9 +58,9 @@ If the user's message names a tighter window, pass it and keep the same smaller-
 
 A request for a larger window than the default is the same idea: pass the numbers they named. Do not invent a tighter window they did not ask for.
 
-## 3. Read that repository
+## 3. Read and publish that repository portrait
 
-Follow `cadri-memory/references/orient.md` in the repo section 2 named. Draft the portrait before you open sessions. Hold the draft. The book is still untouched. When section 2 skipped the portrait, skip this section.
+Follow `cadri-memory/references/orient.md` in the repo section 2 named. Draft and publish the repo portrait before you open sessions, so the user sees an initial memory as soon as the repo read is done. This first version is provisional: it must be supported by the repo alone, with no session-derived claims or `Sources:`. When section 2 skipped the portrait, skip this section.
 
 ## 4. Read them in parallel
 
@@ -67,13 +68,13 @@ Split the sessions into batches of about five. Run at most three subagents at a 
 
 `cadri discover --seed` omits the session that is running the seed. Do not read that session, and do not cite it. Sessions can be large. Read the human's messages first (search for `"role":"user"` or `"type":"user"`), then the surrounding corrections. Run `cadri show` once per session and return from that read. Do not re-parse a session you already printed, and do not read Cadri's source to change how a commit is linked. Also search for a plan: `CreatePlan`, `ExitPlanMode`, a write under `~/.claude/plans` or `~/.cursor/plans`, or a `*.plan.md` file. An accepted plan's decisions follow the Plans section of `maintain.md`. Also search for a canvas: a write whose path contains `/canvases/` and ends in `.canvas.tsx`. An accepted canvas's decisions follow the Canvases section of `maintain.md`. Apply `maintain.md` in this order: corrections, preferences (personal book), decisions and conventions (team book), durable discoveries. Write a rule or fact that generalizes. A session note that only restates the portrait is already in the draft. Never store a secret. Follow Secrets in `maintain.md`: name the credential, never the value.
 
-## 5. You write, portrait first
+## 5. You write, session lessons after reading
 
-You integrate the notes yourself. Subagent notes are not memory until you put them in the books.
+You integrate the notes yourself. Subagent notes are not memory until you put them in the books. The repo portrait was already published before session reading; after integrating all session notes, revise it if the sessions show it is stale or incomplete, and publish that revision before session lessons.
 
 Cursor asks for approval every time the editor creates or edits a file outside the workspace, and the books live under `~/.cadri`. Do not use Write, StrReplace, or Edit on those paths. Read a book file with the Read tool. Draft each file inside the workspace, then publish it with `cadri memory write` as its own command. `cadri init` allowlists `cadri memory`, so that command does not ask. One file per command. A learning that touches several files is one command per file.
 
-Push the portrait first, one learning at a time. Architecture before components and features, so the root `MEMORY.md` and the directory indexes land with the first real file. Then push each session lesson. A learning may touch several files, including the indexes that link a new file. Re-read a file immediately before you change it.
+The initial portrait push happens in section 3. In this pass, publish any portrait revisions first, architecture before components and features, then push each session lesson. A learning may touch several files, including the indexes that link a new file. Re-read a file immediately before you change it.
 
 A new book has no files. Init does not publish a scaffold. Create the root `MEMORY.md` and each directory's `MEMORY.md` in the same push as the first lesson that needs them. Do not push a scaffold of empty indexes by itself. If a book already has files, read the root `MEMORY.md`, the directory indexes, and the topic files you will change, so you update a file instead of adding a near-duplicate.
 

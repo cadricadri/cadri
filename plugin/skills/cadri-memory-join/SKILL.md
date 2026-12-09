@@ -24,7 +24,7 @@ Track this for yourself. The report in section 8 is what the user sees.
 
 - [ ] Sync, then read the team book
 - [ ] Choose the window and the repo
-- [ ] Read that repo against the book
+- [ ] Read that repo against the book and publish portrait changes
 - [ ] Read every session
 - [ ] Sync again, then revise and push each learning
 - [ ] Report
@@ -65,9 +65,9 @@ If the user's message names a tighter window, pass it and keep the same smaller-
 
 A request for a larger window than the default is the same idea: pass the numbers they named. Do not invent a tighter window they did not ask for.
 
-## 4. Read that repository
+## 4. Read and publish the repo portrait changes
 
-Follow `cadri-memory/references/orient.md` in the repo section 3 named. Draft a file only for a subject no existing file owns. Mark a section the code or docs show is stale. Keep a teammate's lesson unless the repo shows it is wrong. A paraphrase of the README is not a reason to replace their file. Hold the draft. The book is still untouched. When section 3 skipped the portrait, skip this section.
+Follow `cadri-memory/references/orient.md` in the repo section 3 named. Draft a file only for a subject no existing file owns. Mark a section the code or docs show is stale. Keep a teammate's lesson unless the repo shows it is wrong. A paraphrase of the README is not a reason to replace their file. Publish repo-supported portrait additions and corrections now, before reading sessions, so the user sees useful memory sooner. Do not include session-derived claims or `Sources:` yet. Sessions may later show that a portrait file needs another revision. When section 3 skipped the portrait, skip this section.
 
 ## 5. Read the sessions in parallel
 
@@ -77,15 +77,15 @@ Sessions can be large. Read the human's messages first (search for `"role":"user
 
 When a candidate contradicts a file you read in step 2, or the docs you read in step 4, say so, and say which side the sessions support.
 
-## 6. Sync again, then you write
+## 6. Sync again, then revise from sessions
 
 ```bash
 cadri memory sync
 ```
 
-Subagent notes are not memory until you put them in the books. Re-read a file immediately before you change it. Someone else may have pushed since step 2.
+Subagent notes are not memory until you put them in the books. Re-read a file immediately before you change it. Someone else may have pushed since step 2. The repo-supported portrait changes were already published in section 4; update them if the session notes show they are stale or incomplete, then publish the session lessons.
 
-Push portrait gaps and stale revisions first, one learning at a time, architecture before components and features. Then push each session lesson.
+Push session-driven portrait revisions first, one learning at a time, architecture before components and features. Then push each session lesson.
 
 **Team book.** Add a portrait file only when no existing file owns the subject, and update that directory's `MEMORY.md` in the same pass. Revise a section the code or the docs show is stale. Keep a teammate's lesson unless the repo or these sessions show it is wrong. When a session and the docs disagree, the session wins if someone corrected the docs. The current code wins if the session describes a structure that is gone. Merge a duplicate instead of adding a second file. Root `MEMORY.md` stays a short discovery guide: the repo path, a few sentences on what the product is and who it is for, then one line per directory.
 
