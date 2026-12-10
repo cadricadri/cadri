@@ -15,7 +15,7 @@ from . import auth, canvases, health, projects
 from . import version as plugin_version
 from .discover import cursor, opencode
 from .files import read_utf8
-from .upload import post_session, without_secrets
+from .upload import bounded_payload, post_session
 
 HARNESSES = ("claude_code", "cursor", "codex", "opencode")
 ALIASES = {"claude": "claude_code"}
@@ -128,22 +128,23 @@ def upload(payload: dict) -> None:
     if binding and isinstance(binding.get("user_id"), str):
         account = binding["user_id"]
     try:
-        status, body = post_session(base, payload, UPLOAD_TIMEOUT_SECONDS, account=account)
+        status, body = post_session(base, payload, account=account)
     except Exception as exc:
         print(f"cadri: {plugin_version.note(f'could not reach {base}: {exc}')}", file=sys.stderr)
         health.failed(base, "upload", None, "network")
-        health.enqueue(base, without_secrets(payload), account)
+        queued, _ = bounded_payload(payload)
+        health.enqueue(base, queued, account)
         return
     error = health.classify(status, body)
     if error == "no_organization" and rebind(base, account):
         try:
-            status, body = post_session(base, payload, UPLOAD_TIMEOUT_SECONDS, account=account)
+            status, body = post_session(base, payload, account=account)
         except Exception:
             status, body = None, {}
         error = health.classify(status, body)
     if status in (200, 201):
         health.record_success(base)
-        health.drain(base, lambda url, queued, who: post_session(url, queued, UPLOAD_TIMEOUT_SECONDS, account=who))
+        health.drain(base, lambda url, queued, who: post_session(url, queued, account=who))
         return
     fix = health.hint(error)
     detail = f"; {fix}" if fix else ""
@@ -153,7 +154,8 @@ def upload(payload: dict) -> None:
     )
     health.failed(base, "upload", status, error)
     if error in health.RETRYABLE:
-        health.enqueue(base, without_secrets(payload), account)
+        queued, _ = bounded_payload(payload)
+        health.enqueue(base, queued, account)
 
 
 def capture(harness: str, event: dict) -> None:

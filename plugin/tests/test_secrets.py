@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
@@ -19,7 +20,7 @@ from cadri.discover.types import SessionRef
 from cadri.install import bundles
 from cadri.memory import digests
 from cadri.secrets import redact
-from cadri.upload import MAX_REQUEST_BYTES, bounded_payload, without_secrets
+from cadri.upload import MAX_REQUEST_BYTES, SHRINK_REQUEST_BYTES, bounded_payload, post_session, without_secrets
 
 GITHUB = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 OPENAI = "sk-proj-" + "a1B2c3D4e5F6g7H8i9J0"
@@ -44,13 +45,69 @@ class RedactTests(unittest.TestCase):
             _, size = bounded_payload(payload)
         self.assertLessEqual(size, MAX_REQUEST_BYTES)
 
+    def test_escaping_and_unicode_stay_inside_a_small_limit(self):
+        content = "start\n" + ("quote \" slash \\ emoji 😀 control \x01\n" * 2000) + "end"
+        with redirect_stderr(io.StringIO()):
+            bounded, size = bounded_payload({"thread_id": "t", "content": content}, 8000)
+        self.assertLessEqual(size, 8000)
+        self.assertEqual(size, len(json.dumps(bounded, ensure_ascii=False).encode("utf-8")))
+        self.assertTrue(bounded["content"].startswith("start"))
+        self.assertTrue(bounded["content"].rstrip().endswith("end"))
+        self.assertIn("truncated by Cadri", bounded["content"])
+
+    def test_a_413_is_retried_with_a_smaller_transcript(self):
+        payload = {"thread_id": "t", "content": "start\n" + ("x" * (SHRINK_REQUEST_BYTES + 5000)) + "\nend"}
+        too_large = urllib.error.HTTPError(
+            "https://example.invalid/api/sessions",
+            413,
+            "too large",
+            hdrs=None,
+            fp=io.BytesIO(b""),
+        )
+        response = mock.MagicMock()
+        response.status = 201
+        response.read.return_value = b"{}"
+        response.__enter__.return_value = response
+        with (
+            redirect_stderr(io.StringIO()),
+            mock.patch("cadri.upload.cadri_auth.auth_headers", return_value={}),
+            mock.patch("cadri.upload.urllib.request.urlopen", side_effect=[too_large, response]) as opened,
+        ):
+            status, _ = post_session("https://example.invalid", payload)
+        self.assertEqual(status, 201)
+        self.assertEqual(opened.call_count, 2)
+        second = opened.call_args_list[1].args[0].data
+        self.assertLessEqual(len(second), SHRINK_REQUEST_BYTES)
+        self.assertIn("truncated by Cadri", second.decode())
+
+    def test_a_broken_pipe_on_one_session_does_not_stop_the_rest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = Path(tmp) / "a.jsonl"
+            second = Path(tmp) / "b.jsonl"
+            first.write_text('{"type":"user","message":{"content":"one"}}\n', encoding="utf-8")
+            second.write_text('{"type":"user","message":{"content":"two"}}\n', encoding="utf-8")
+            refs = [
+                SessionRef(harness="codex", thread_id="a", path=first, updated_at=2),
+                SessionRef(harness="codex", thread_id="b", path=second, updated_at=1),
+            ]
+            pipe = urllib.error.URLError(BrokenPipeError(32, "Broken pipe"))
+            with (
+                mock.patch.object(cli, "post_session", side_effect=[pipe, (201, {})]) as post,
+                mock.patch.object(cli.health, "enqueue"),
+                mock.patch.object(cli.health, "failed"),
+            ):
+                result = cli.upload_sessions("https://example.invalid", refs, MAX_REQUEST_BYTES)
+        self.assertEqual(result["uploaded"], 1)
+        self.assertEqual(result["errors"], 1)
+        self.assertEqual(post.call_count, 2)
+
     def test_all_harness_transcript_shapes_share_the_same_safe_upload_boundary(self):
         harness_payloads = {
             "claude_code": '{"type":"assistant","message":{"content":"large"}}',
             "cursor": '{"role":"assistant","content":"large"}',
             "codex": '{"type":"response_item","payload":{"text":"large"}}',
-            "opencode": '{"info":{"id":"large"},"messages":[{"parts":[{"text":"large"}]}]}',
         }
+        opencode = '{"info":{"id":"large"},"messages":[{"parts":[{"text":"large"}]}]}'
         for harness, sample in harness_payloads.items():
             with self.subTest(harness=harness), tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "session.jsonl"
@@ -60,11 +117,30 @@ class RedactTests(unittest.TestCase):
                     result = cli.upload_sessions("https://example.invalid", [ref], MAX_REQUEST_BYTES * 2)
                 self.assertEqual(result["uploaded"], 1)
                 sent = post.call_args.args[1]
-                from cadri.upload import bounded_payload
                 bounded, size = bounded_payload(sent)
                 self.assertLessEqual(size, MAX_REQUEST_BYTES)
                 self.assertTrue(bounded["content"].startswith(sample))
                 self.assertIn("truncated by Cadri", bounded["content"])
+        with redirect_stderr(io.StringIO()):
+            bounded, size = bounded_payload(
+                {
+                    "thread_id": "large",
+                    "harness": "opencode",
+                    "content": opencode + "\n" + ("x" * (MAX_REQUEST_BYTES + 500)) + "\nEND",
+                }
+            )
+        self.assertLessEqual(size, MAX_REQUEST_BYTES)
+        self.assertTrue(bounded["content"].startswith(opencode))
+        self.assertIn("truncated by Cadri", bounded["content"])
+
+    def test_a_corrupt_opencode_database_skips_that_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.db"
+            path.write_text("not a database", encoding="utf-8")
+            ref = SessionRef(harness="opencode", thread_id="a", path=path, updated_at=0)
+            result = cli.upload_sessions("https://example.invalid", [ref], MAX_REQUEST_BYTES)
+        self.assertEqual(result["uploaded"], 0)
+        self.assertEqual(result["errors"], 1)
 
     def test_known_tokens_are_removed_and_the_sentence_stays(self):
         text = f"Use {GITHUB} and {STRIPE} and {OPENAI} and {AWS} for the deploy."

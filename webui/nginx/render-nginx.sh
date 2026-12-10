@@ -53,12 +53,12 @@ security_headers() {
     fi
 }
 
-app_locations() {
-    hsts=$1
+proxy_to_engine() {
+    # $1 is client_max_body_size. Session uploads are larger than other API calls:
+    # one transcript is a single JSON string, and a 71 MiB session was refused
+    # with 413 before the engine could store a truncated copy.
     cat <<EOF
-    # /metrics is intentionally not listed. Prometheus scrapes the engine Service
-    # inside the cluster. Adding it here would publish metrics on the public NLB.
-    location ~ ^/(api/|auth/|git/|healthz\$) {
+        client_max_body_size $1;
         proxy_pass ${upstream};
         proxy_http_version 1.1;
         proxy_set_header Connection "";
@@ -66,8 +66,27 @@ app_locations() {
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_set_header X-Forwarded-Host \$host;
-        proxy_read_timeout 60s;
-        proxy_send_timeout 60s;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+EOF
+}
+
+app_locations() {
+    hsts=$1
+    cat <<EOF
+    # /metrics is intentionally not listed. Prometheus scrapes the engine Service
+    # inside the cluster. Adding it here would publish metrics on the public NLB.
+    # Regex locations use the first match, so the session routes stay ahead of /api/.
+    location ~ ^/api/(sessions|transcripts)\$ {
+EOF
+    proxy_to_engine 96m
+    cat <<EOF
+    }
+
+    location ~ ^/(api/|auth/|git/|healthz\$) {
+EOF
+    proxy_to_engine 32m
+    cat <<EOF
     }
 
     location /assets/ {

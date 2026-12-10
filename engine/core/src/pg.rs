@@ -265,6 +265,11 @@ pub(crate) async fn check(pool: &PgPool) -> Result<(), String> {
         .map_err(|err| err.to_string())
 }
 
+fn search_index_rejected(err: &sqlx::Error) -> bool {
+    let text = err.to_string();
+    text.contains("tsvector") || text.contains("string is too long")
+}
+
 pub(crate) async fn upsert(
     pool: &PgPool,
     org_id: &str,
@@ -288,40 +293,54 @@ pub(crate) async fn upsert(
     .is_none();
     let timestamp = db::now();
     let upsert_sql = schema::session_upsert(Dialect::Postgres);
-    crate::telemetry::time_postgres(
-        "session_upsert",
-        sqlx::query(&upsert_sql)
-            .bind(org_id)
-            .bind(&write.thread_id)
-            .bind(&incoming.hook_event)
-            .bind(&timestamp)
-            .bind(user_id)
-            .bind(&incoming.harness)
-            .bind(&incoming.harness_version)
-            .bind(&incoming.model)
-            .bind(&incoming.model_version)
-            .bind(&incoming.timestamp)
-            .bind(&write.preview)
-            .bind(write.bytes)
-            .bind(&write.view_json)
-            .bind(&write.prompt)
-            .bind(&write.started_at)
-            .bind(&write.ended_at)
-            .bind(write.user_turns)
-            .bind(&write.summary_model)
-            .bind(write.assistant_turns)
-            .bind(write.tool_calls)
-            .bind(&write.tool_counts)
-            .bind(write.has_writes)
-            .bind(&incoming.project_id)
-            .bind(&incoming.cwd)
-            .bind(&incoming.git_remote)
-            .bind(&incoming.git_root)
-            .bind(&write.search_text)
-            .execute(pool),
-    )
-    .await
-    .map_err(|err| format!("failed to store session: {err}"))?;
+    // Search indexing must not fail the upload. A tsvector limit is the same
+    // class of failure as an oversized transcript: the session is the record.
+    let searches = [write.search_text.as_str(), ""];
+    for (attempt, search) in searches.into_iter().enumerate() {
+        match crate::telemetry::time_postgres(
+            "session_upsert",
+            sqlx::query(&upsert_sql)
+                .bind(org_id)
+                .bind(&write.thread_id)
+                .bind(&incoming.hook_event)
+                .bind(&timestamp)
+                .bind(user_id)
+                .bind(&incoming.harness)
+                .bind(&incoming.harness_version)
+                .bind(&incoming.model)
+                .bind(&incoming.model_version)
+                .bind(&incoming.timestamp)
+                .bind(&write.preview)
+                .bind(write.bytes)
+                .bind(&write.view_json)
+                .bind(&write.prompt)
+                .bind(&write.started_at)
+                .bind(&write.ended_at)
+                .bind(write.user_turns)
+                .bind(&write.summary_model)
+                .bind(write.assistant_turns)
+                .bind(write.tool_calls)
+                .bind(&write.tool_counts)
+                .bind(write.has_writes)
+                .bind(&incoming.project_id)
+                .bind(&incoming.cwd)
+                .bind(&incoming.git_remote)
+                .bind(&incoming.git_root)
+                .bind(search)
+                .execute(pool),
+        )
+        .await
+        {
+            Ok(_) => break,
+            Err(err) if attempt == 0 && search_index_rejected(&err) => {
+                eprintln!(
+                    "session {} stored without a search index: {err}",
+                    write.thread_id
+                );
+            }
+            Err(err) => return Err(format!("failed to store session: {err}")),
+        }
+    }
     if let Err(err) = record_memory_events(
         pool,
         org_id,

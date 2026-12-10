@@ -31,6 +31,11 @@ use crate::Database;
 static MEMORY_ROOTS: AtomicU64 = AtomicU64::new(0);
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Session posts only. A single agent transcript is one JSON string, and the
+/// 32 MiB limit rejected a real 71 MiB upload before the handler could store it.
+/// nginx on `/api/sessions` and `/api/transcripts` allows the same size. The
+/// transcript is cut down before it is parsed, so the extra room is not stored.
+const MAX_SESSION_BODY_BYTES: usize = 96 * 1024 * 1024;
 
 #[derive(Clone)]
 struct AppState {
@@ -80,11 +85,21 @@ fn assemble_db(
             "/api/projects/{project_id}/members/{user_id}",
             delete(remove_project_member),
         )
-        .route("/api/sessions", get(list_sessions).post(post_session))
+        .route(
+            "/api/sessions",
+            get(list_sessions)
+                .post(post_session)
+                .layer(DefaultBodyLimit::max(MAX_SESSION_BODY_BYTES)),
+        )
         .route("/api/sessions/{session_id}", get(get_session))
         .route("/api/search/sessions", get(search_sessions))
         // Plugins released before the sessions rename still call these paths.
-        .route("/api/transcripts", get(list_sessions).post(post_session))
+        .route(
+            "/api/transcripts",
+            get(list_sessions)
+                .post(post_session)
+                .layer(DefaultBodyLimit::max(MAX_SESSION_BODY_BYTES)),
+        )
         .route("/api/transcripts/{session_id}", get(get_session))
         .route("/api/memories", get(get_memories))
         .route("/api/memories/quiet", get(get_quiet_memories))

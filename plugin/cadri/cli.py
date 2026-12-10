@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -35,7 +36,7 @@ from .state import Session
 from .memory.layout import has_lessons
 from . import health, sessions, telemetry, update
 from . import version as plugin_version
-from .upload import post_session
+from .upload import bounded_payload, post_session, size_reset
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 BACKFILL_MAX_BYTES = 24 * 1024 * 1024
@@ -180,7 +181,10 @@ def ensure_auth(base: str, skip_login: bool) -> None:
 
 def read_session_content(ref: SessionRef) -> str:
     if ref.harness == "opencode":
-        return export_session_json(ref.path, ref.thread_id)
+        try:
+            return export_session_json(ref.path, ref.thread_id)
+        except (OSError, sqlite3.Error) as exc:
+            raise CliError(f"could not read {ref.path}: {exc}") from exc
     try:
         if ref.harness == "codex":
             return codex.read_rollout(ref.path)
@@ -202,10 +206,6 @@ def upload_sessions(base: str, sessions: list[SessionRef], max_bytes: int) -> di
             print(f"cadri: skip {ref.harness}/{ref.thread_id}: {exc}", file=sys.stderr)
             errors += 1
             continue
-        size = len(content.encode())
-        if bytes_used + size > max_bytes and uploaded > 0:
-            skipped += 1
-            continue
         payload = {
             "thread_id": ref.thread_id,
             "content": content,
@@ -222,14 +222,29 @@ def upload_sessions(base: str, sessions: list[SessionRef], max_bytes: int) -> di
         hint = directory_for_session(ref)
         if hint is not None:
             payload.update(project_mod.context_for_cwd(hint))
+        payload, sent = bounded_payload(payload)
+        if bytes_used + sent > max_bytes and uploaded > 0:
+            skipped += 1
+            continue
         try:
-            status, body = post_session(base, payload)
+            status, body = post_session(base, payload, size=sent)
         except (OSError, ValueError) as exc:
             health.failed(base, "upload_sessions", None, "network")
+            # One oversized transcript closes the socket. The rest of the install
+            # still has sessions worth sending. A server that is actually down
+            # raises here instead.
+            if size_reset(exc):
+                health.enqueue(base, payload, None)
+                print(
+                    f"cadri: upload {ref.harness}/{ref.thread_id} failed ({exc}); continuing",
+                    file=sys.stderr,
+                )
+                errors += 1
+                continue
             raise CliError(f"could not reach {base}: {exc}") from exc
         if status in (200, 201):
             uploaded += 1
-            bytes_used += size
+            bytes_used += sent
             by_harness[ref.harness] = by_harness.get(ref.harness, 0) + 1
             health.record_success(base)
             continue

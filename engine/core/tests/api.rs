@@ -599,13 +599,13 @@ async fn errors_are_json() {
 }
 
 #[tokio::test]
-async fn bodies_over_32_mib_are_rejected() {
+async fn a_session_over_32_mib_is_stored_instead_of_rejected() {
+    // nginx used to answer 413 for this size and close the socket. The session
+    // route now accepts it and the transcript is cut down before it is parsed.
     let app = app(Arc::new(NoAuth));
-    let (status, _, _) = send(&app, post_session("big", &"x".repeat(31 << 20), &[])).await;
-    assert_eq!(status, StatusCode::OK);
     let (status, _, body) = send(&app, post_session("big", &"x".repeat(33 << 20), &[])).await;
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert!(body["error"].is_string());
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["session_id"], "big");
 }
 
 #[tokio::test]

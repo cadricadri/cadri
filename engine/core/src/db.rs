@@ -114,13 +114,86 @@ impl IncomingSession {
     }
 
     pub(crate) fn has_body(&self) -> bool {
-        !self.layer_a_content().is_empty()
+        !self.content.is_empty()
+            || self
+                .trajectory
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
             || self
                 .transcript_text
                 .as_ref()
                 .is_some_and(|value| !value.is_empty())
             || self.conversation.is_some()
     }
+}
+
+/// Raw transcript kept for parsing. A longer upload keeps the start and the end:
+/// the task is usually at the start, and the latest turns are at the end.
+const MAX_TRANSCRIPT_BYTES: usize = 24 * 1024 * 1024;
+const TRANSCRIPT_MARKER: &str =
+    "\n… [session transcript truncated by Cadri to fit the upload limit] …\n";
+
+/// Cut `content` down before it is parsed and stored. The marker is not JSON, so
+/// the transcript parser skips that line and still reads the turns on either side.
+fn bound_transcript(content: String) -> String {
+    clip(content, MAX_TRANSCRIPT_BYTES)
+}
+
+fn clip(content: String, max_bytes: usize) -> String {
+    if content.len() <= max_bytes {
+        return content;
+    }
+    let original = content.len();
+    let budget = max_bytes.saturating_sub(TRANSCRIPT_MARKER.len());
+    let head_end = snap_head(&content, budget / 2);
+    let mut tail_start = snap_tail(&content, content.len().saturating_sub(budget - budget / 2));
+    if tail_start < head_end {
+        tail_start = head_end;
+    }
+    let mut out =
+        String::with_capacity(head_end + TRANSCRIPT_MARKER.len() + content.len() - tail_start);
+    out.push_str(&content[..head_end]);
+    out.push_str(TRANSCRIPT_MARKER);
+    out.push_str(&content[tail_start..]);
+    if out.len() > max_bytes {
+        out.truncate(floor_char(&out, max_bytes));
+    }
+    eprintln!(
+        "truncated session transcript from {original} bytes to {} bytes",
+        out.len()
+    );
+    out
+}
+
+fn snap_head(text: &str, index: usize) -> usize {
+    let index = floor_char(text, index.min(text.len()));
+    match text[..index].rfind('\n') {
+        Some(at) => at + 1,
+        None => index,
+    }
+}
+
+fn snap_tail(text: &str, index: usize) -> usize {
+    let index = floor_char(text, index.min(text.len()));
+    if index == 0 || index >= text.len() || text.as_bytes().get(index - 1) == Some(&b'\n') {
+        return index;
+    }
+    // Prefer the next line, so a cut does not start in the middle of a JSON object.
+    // If that would drop the final line, keep that line from its own start.
+    match text[index..].find('\n') {
+        Some(at) if index + at + 1 < text.len() => index + at + 1,
+        _ => match text[..index].rfind('\n') {
+            Some(at) => at + 1,
+            None => index,
+        },
+    }
+}
+
+fn floor_char(text: &str, mut index: usize) -> usize {
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -673,7 +746,7 @@ pub(crate) fn session_write(incoming: &IncomingSession) -> SessionWrite {
         .thread_id()
         .expect("caller validates thread_id")
         .to_string();
-    let raw = incoming.layer_a_content();
+    let raw = bound_transcript(incoming.layer_a_content());
     let parsed = transcript::parse(&raw, incoming.conversation.as_ref());
     let summary = summary_from(&parsed);
     let shown = preview_text(incoming.transcript_text.as_deref(), &parsed, &raw);
@@ -1620,6 +1693,28 @@ mod tests {
         assert!(shown.starts_with("line "));
         assert!(shown.ends_with('…'));
         assert!(shown.chars().count() <= PREVIEW_CHARS + 1);
+    }
+
+    #[test]
+    fn an_oversized_transcript_keeps_the_first_and_last_turns() {
+        let head = r#"{"type":"user","message":{"role":"user","content":"HEAD_TOKEN"}}"#;
+        let tail = r#"{"type":"user","message":{"role":"user","content":"TAIL_TOKEN"}}"#;
+        let content = format!("{head}\n{}\n{tail}\n", "x".repeat(800));
+        let clipped = clip(content, 500);
+        assert!(clipped.len() <= 500);
+        assert!(clipped.contains("HEAD_TOKEN"));
+        assert!(clipped.contains("TAIL_TOKEN"));
+        assert!(clipped.contains("truncated by Cadri"));
+        let connection = open_in_memory().unwrap();
+        upsert(&connection, "default", "user", &incoming("wide", &clipped)).unwrap();
+        let stored = get(&connection, "default", "wide").unwrap().unwrap();
+        let texts: Vec<_> = stored
+            .view
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["HEAD_TOKEN", "TAIL_TOKEN"]);
     }
 
     #[test]

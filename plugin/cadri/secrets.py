@@ -76,31 +76,34 @@ _PLACEHOLDERS = {
 _WIF = r"[5KL9c][1-9A-HJ-NP-Za-km-z]{50,51}"
 _XPRV = r"[xtuyvz]prv[1-9A-HJ-NP-Za-km-z]{100,112}"
 
+# Possessive quantifiers (`{n,}+`). A long run of ordinary letters must not make
+# the engine retry every length when the trailing "not a token character" check
+# fails. That retry was quadratic and stalled upload of a large transcript.
 _TOKEN = re.compile(
     "(?<![A-Za-z0-9])(?:"
     + "|".join(
         (
-            r"github_pat_[A-Za-z0-9_]{22,}",
-            r"gh[pousr]_[A-Za-z0-9]{36,}",
-            r"gl(?:pat|ptt|dt|rt)-[A-Za-z0-9_\-]{16,}",
-            r"xox[baprs]-[A-Za-z0-9\-]{10,}",
+            r"github_pat_[A-Za-z0-9_]{22,}+",
+            r"gh[pousr]_[A-Za-z0-9]{36,}+",
+            r"gl(?:pat|ptt|dt|rt)-[A-Za-z0-9_\-]{16,}+",
+            r"xox[baprs]-[A-Za-z0-9\-]{10,}+",
             r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+",
-            r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}",
-            r"whsec_[A-Za-z0-9]{10,}",
-            r"sk-(?:ant-|proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,}",
+            r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}+",
+            r"whsec_[A-Za-z0-9]{10,}+",
+            r"sk-(?:ant-|proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,}+",
             r"(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}",
             r"AIza[0-9A-Za-z_\-]{35}",
-            r"ya29\.[0-9A-Za-z_\-]{20,}",
-            r"npm_[A-Za-z0-9]{36,}",
-            r"hf_[A-Za-z0-9]{30,}",
+            r"ya29\.[0-9A-Za-z_\-]{20,}+",
+            r"npm_[A-Za-z0-9]{36,}+",
+            r"hf_[A-Za-z0-9]{30,}+",
             r"dop_v1_[a-f0-9]{64}",
             r"SG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43}",
-            r"shp(?:at|ca|ss)_[a-fA-F0-9]{32,}",
-            r"pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_\-]{20,}",
-            r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
-            r"sbp_[A-Za-z0-9]{20,}",
-            r"lin_api_[A-Za-z0-9]{20,}",
-            r"ntn_[A-Za-z0-9]{40,}",
+            r"shp(?:at|ca|ss)_[a-fA-F0-9]{32,}+",
+            r"pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_\-]{20,}+",
+            r"eyJ[A-Za-z0-9_\-]{10,}+\.[A-Za-z0-9_\-]{10,}+\.[A-Za-z0-9_\-]{10,}+",
+            r"sbp_[A-Za-z0-9]{20,}+",
+            r"lin_api_[A-Za-z0-9]{20,}+",
+            r"ntn_[A-Za-z0-9]{40,}+",
             _XPRV,
             _WIF,
         )
@@ -129,10 +132,13 @@ _MNEMONIC_WORD = re.compile(r"\b[A-Za-z]{3,8}\b")
 _MNEMONIC_LENGTHS = (24, 21, 18, 15, 12)
 _BIP39 = frozenset(Path(__file__).with_name("bip39_english.txt").read_text(encoding="utf-8").split())
 
-_BEARER = re.compile(r"(?i)\b(Bearer|Basic)\s+([A-Za-z0-9\-._~+/]{8,}={0,3})")
+_BEARER = re.compile(r"(?i)\b(Bearer|Basic)\s+([A-Za-z0-9\-._~+/]{8,}+={0,3})")
 
+# Scheme, user, and password lengths are capped. An unbounded `*` before `://`
+# retries every split of a long line and made redaction quadratic.
 _URL = re.compile(
-    r"(?P<scheme>[a-z][a-z0-9+.-]*://)(?P<user>[^/\s:@]+):(?P<password>[^@\s]{6,})@"
+    r"(?P<scheme>[a-z][a-z0-9+.-]{0,40}://)"
+    r"(?P<user>[^/\s:@]{1,256}):(?P<password>[^@\s]{6,4096})@"
 )
 
 _ASSIGN = re.compile(
@@ -152,19 +158,32 @@ _KEY_HINTS = {"api", "secret", "access", "private", "priv", "signing", "auth", "
 
 
 def redact(text: str) -> str:
-    """Return `text` with credential values replaced by `[redacted]`."""
+    """Return `text` with credential values replaced by `[redacted]`.
+
+    Patterns that need a literal prefix are skipped when the text cannot match.
+    Each one otherwise scans the whole transcript, and a large session upload
+    runs this once on the way out.
+    """
     if not text:
         return text
-    text = _PEM.sub(PRIVATE_KEY, text)
-    text = _PGP.sub(PRIVATE_KEY, text)
+    if "-----BEGIN" in text:
+        if "PRIVATE KEY" in text:
+            text = _PEM.sub(PRIVATE_KEY, text)
+        if "PGP PRIVATE" in text:
+            text = _PGP.sub(PRIVATE_KEY, text)
     text = _TOKEN.sub(_token, text)
     text = _redact_hex_keys(text)
-    text = _SOLANA_KEYPAIR.sub(_solana_keypair, text)
-    text = _redact_keystore(text)
+    if "[" in text:
+        text = _SOLANA_KEYPAIR.sub(_solana_keypair, text)
+    if "ciphertext" in text.lower():
+        text = _redact_keystore(text)
     text = _redact_mnemonics(text)
-    text = _BEARER.sub(_bearer, text)
-    text = _URL.sub(_url, text)
-    text = _ASSIGN.sub(_assign, text)
+    if re.search(r"(?i)(?:bearer|basic)\s", text):
+        text = _BEARER.sub(_bearer, text)
+    if "://" in text:
+        text = _URL.sub(_url, text)
+    if "=" in text or ":" in text:
+        text = _ASSIGN.sub(_assign, text)
     return text
 
 
