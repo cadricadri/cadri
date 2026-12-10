@@ -267,6 +267,125 @@ button {
   color: inherit;
 }
 
+.nav-support button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.nav-support button:hover,
+.nav-support a:hover {
+  color: var(--ink);
+}
+
+/* First-run product tour */
+.product-tour-layer {
+  position: fixed;
+  z-index: 2147483647;
+  inset: 0;
+  pointer-events: none;
+}
+
+.tour-dimmer {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, #090713 65%, transparent);
+  pointer-events: auto;
+}
+
+.tour-spotlight {
+  position: fixed;
+  z-index: 1;
+  border: 2px solid var(--cyan);
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: 0 0 0 9999px color-mix(in srgb, #090713 65%, transparent), 0 0 0 5px color-mix(in srgb, var(--cyan) 18%, transparent);
+  pointer-events: none;
+}
+
+.product-tour {
+  position: absolute;
+  z-index: 2;
+  right: 24px;
+  bottom: 24px;
+  width: min(440px, calc(100vw - 32px));
+  padding: 22px 24px 18px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: 0 18px 60px color-mix(in srgb, #090713 35%, transparent);
+  pointer-events: auto;
+}
+
+.tour-heading,
+.tour-footer,
+.tour-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.tour-kicker {
+  margin: 0;
+  color: var(--pink);
+  font-family: var(--px);
+  font-size: 10px;
+  line-height: 1.5;
+  text-transform: uppercase;
+}
+
+.tour-close {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mute);
+  font-size: 22px;
+  line-height: 1;
+}
+
+.product-tour h2 {
+  margin: 14px 0 8px;
+  font-size: 20px;
+  line-height: 1.25;
+}
+
+.tour-copy p {
+  margin: 0 0 8px;
+  color: var(--mute);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.tour-copy p:last-child {
+  margin-bottom: 22px;
+}
+
+.tour-footer {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.tour-controls {
+  justify-content: flex-end;
+}
+
+@media (max-width: 640px) {
+  .product-tour {
+    right: 12px;
+    bottom: 12px;
+    width: calc(100vw - 24px);
+    padding: 18px;
+  }
+}
+
 .nav-footer .nav-signout {
   display: inline-flex;
   align-items: center;

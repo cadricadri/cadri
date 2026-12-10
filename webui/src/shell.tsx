@@ -3,6 +3,7 @@ import { Link, NavLink, Navigate, Route, Routes, useLocation, useParams } from "
 import { NavGlyph } from "./icons";
 import { Page } from "./page";
 import { useSession } from "./session";
+import { ProductTour, TOUR_SEEN_KEY } from "./tour";
 
 const Memories = lazy(() => import("./pages/Memories"));
 const Sessions = lazy(() => import("./pages/sessions/SessionList"));
@@ -81,11 +82,32 @@ function Shell({ children }: { children: ReactNode }) {
   const session = useSession();
   const narrow = useNarrowScreen();
   const [open, setOpen] = useState(false);
+  const [tourOpen, setTourOpen] = useState(false);
   const menuRef = useRef<HTMLButtonElement>(null);
   const navRef = useRef<HTMLElement>(null);
   const wasOpen = useRef(false);
   const { pathname } = useLocation();
   const access = useBillingAccess(session.workos, pathname);
+
+  useEffect(() => {
+    try {
+      if (localStorage.getItem(TOUR_SEEN_KEY) !== "1") {
+        setTourOpen(true);
+      }
+    } catch {
+      // Keep first-run onboarding available when storage is blocked.
+      setTourOpen(true);
+    }
+  }, []);
+
+  function closeTour(): void {
+    try {
+      localStorage.setItem(TOUR_SEEN_KEY, "1");
+    } catch {
+      // Dismissal still applies for this visit.
+    }
+    setTourOpen(false);
+  }
 
   useEffect(() => {
     setOpen(false);
@@ -171,23 +193,24 @@ function Shell({ children }: { children: ReactNode }) {
           <NavLink
             to="/"
             end
+            data-tour="memories-nav"
             className={({ isActive }) => linkClass({ isActive: isActive || pathname.startsWith("/memories/") })}
             data-tone="pink"
           >
             <NavGlyph name="memories" />
             Memories
           </NavLink>
-          <NavLink to="/sessions" className={linkClass} data-tone="cyan">
+          <NavLink to="/sessions" className={linkClass} data-tone="cyan" data-tour="sessions-nav">
             <NavGlyph name="sessions" />
             Sessions
           </NavLink>
-          <NavLink to="/usage" className={linkClass} data-tone="sun">
+          <NavLink to="/usage" className={linkClass} data-tone="sun" data-tour="usage-nav">
             <NavGlyph name="usage" />
             Usage Statistics
           </NavLink>
           <div className="nav-rule" role="separator" />
           {session.workos ? (
-            <NavLink to="/team" className={linkClass} data-tone="lav">
+            <NavLink to="/team" className={linkClass} data-tone="lav" data-tour="team-nav">
               <NavGlyph name="team" />
               Team
             </NavLink>
@@ -214,6 +237,7 @@ function Shell({ children }: { children: ReactNode }) {
             aria-expanded={open}
             aria-controls="app-nav"
             aria-label={open ? "Close menu" : "Open menu"}
+            data-tour="menu"
             onClick={() => setOpen((value) => !value)}
           >
             <span />
@@ -229,6 +253,7 @@ function Shell({ children }: { children: ReactNode }) {
           {access === "locked" && pathname !== "/billing" ? <TrialEnded /> : children}
         </div>
       </div>
+      {tourOpen ? <ProductTour onClose={closeTour} /> : null}
     </div>
   );
 }
@@ -419,9 +444,15 @@ function ThemeGlyph({ children }: { children: ReactNode }) {
 }
 
 function SupportLine() {
+  const [tourOpen, setTourOpen] = useState(false);
   return (
-    <p className="nav-support">
-      questions? <a href="mailto:support@cadri.io">support@cadri.io</a>
-    </p>
+    <>
+      <p className="nav-support">
+        <button type="button" data-tour="tour-link" onClick={() => setTourOpen(true)}>Take a tour</button>
+        <span aria-hidden="true"> · </span>
+        questions? <a href="mailto:support@cadri.io">support@cadri.io</a>
+      </p>
+      {tourOpen ? <ProductTour onClose={() => setTourOpen(false)} /> : null}
+    </>
   );
 }

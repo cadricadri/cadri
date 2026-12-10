@@ -668,7 +668,7 @@ export default function Memories() {
             Team memory is per project, personal is per account. One control picks
             the project (and implies team); Me is the personal book beside it.
           */}
-          <div className="memory-switch memory-book-switch" role="group" aria-label="Memory book">
+          <div className="memory-switch memory-book-switch" role="group" aria-label="Memory book" data-tour="memory-scope">
             {projects.length > 0 ? (
               <label
                 className={
@@ -729,7 +729,7 @@ export default function Memories() {
               <button type="button" aria-pressed={!committed} onClick={showFiles}>
                 Files
               </button>
-              <button type="button" aria-pressed={committed} onClick={showCommitted}>
+              <button type="button" aria-pressed={committed} data-tour="memory-history" onClick={showCommitted}>
                 Memory Commit History
               </button>
             </div>
@@ -738,7 +738,7 @@ export default function Memories() {
             <CommitLog commits={store.commits} scope={scope} projectId={projectId} onOpen={openFile} />
           ) : null}
           {store && !committed ? (
-            <div className="memory-workspace">
+            <div className="memory-workspace" data-tour="memory-workspace">
               <FileTree
                 store={store}
                 activePath={

@@ -344,7 +344,7 @@ export default function SessionList() {
                   {ordered.map((row) => (
                     <tr key={row.session_id} className="session-row" onClick={(event) => openRow(event, row)}>
                       <td className="session-id">
-                        <Link to={sessionLink(row.session_id)} title={row.session_id}>
+                        <Link to={sessionLink(row.session_id)} title={row.session_id} data-tour="session-detail-link">
                           {shortId(row.session_id)}
                         </Link>
                       </td>

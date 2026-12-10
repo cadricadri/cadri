@@ -110,7 +110,7 @@ export default function SessionDetail() {
       </Link>
       {detail ? (
         <div className="session-detail">
-          <section className="session-chat" aria-label="Conversation">
+          <section className="session-chat" aria-label="Conversation" data-tour="session-chat">
             <ChatThread
               messages={detail.messages}
               plans={detail.plans ?? []}
