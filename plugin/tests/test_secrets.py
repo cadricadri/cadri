@@ -14,10 +14,12 @@ from unittest import mock
 from support import PLUGIN
 
 from cadri import capture
+from cadri import cli
+from cadri.discover.types import SessionRef
 from cadri.install import bundles
 from cadri.memory import digests
 from cadri.secrets import redact
-from cadri.upload import without_secrets
+from cadri.upload import MAX_REQUEST_BYTES, bounded_payload, without_secrets
 
 GITHUB = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 OPENAI = "sk-proj-" + "a1B2c3D4e5F6g7H8i9J0"
@@ -27,6 +29,43 @@ AWS_EXAMPLE = "AKIAIOSFODNN7EXAMPLE"
 
 
 class RedactTests(unittest.TestCase):
+    def test_oversized_transcript_is_truncated_to_actual_json_request_limit(self):
+        payload = {"thread_id": "large", "content": "start\n" + ("x" * (MAX_REQUEST_BYTES + 1000)) + "\nend", "harness": "codex"}
+        with redirect_stderr(io.StringIO()):
+            bounded, size = bounded_payload(payload)
+        self.assertLessEqual(size, MAX_REQUEST_BYTES)
+        self.assertIn("start", bounded["content"])
+        self.assertIn("end", bounded["content"])
+        self.assertIn("truncated by Cadri", bounded["content"])
+
+    def test_json_expansion_is_included_in_upload_limit(self):
+        payload = {"content": "\\\"" * (MAX_REQUEST_BYTES // 4 + 10)}
+        with redirect_stderr(io.StringIO()):
+            _, size = bounded_payload(payload)
+        self.assertLessEqual(size, MAX_REQUEST_BYTES)
+
+    def test_all_harness_transcript_shapes_share_the_same_safe_upload_boundary(self):
+        harness_payloads = {
+            "claude_code": '{"type":"assistant","message":{"content":"large"}}',
+            "cursor": '{"role":"assistant","content":"large"}',
+            "codex": '{"type":"response_item","payload":{"text":"large"}}',
+            "opencode": '{"info":{"id":"large"},"messages":[{"parts":[{"text":"large"}]}]}',
+        }
+        for harness, sample in harness_payloads.items():
+            with self.subTest(harness=harness), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "session.jsonl"
+                path.write_text(sample + "\n" + ("x" * (MAX_REQUEST_BYTES + 500)) + "\nEND", encoding="utf-8")
+                ref = SessionRef(harness=harness, thread_id="large", path=path, updated_at=0)
+                with mock.patch.object(cli, "post_session", return_value=(201, {})) as post:
+                    result = cli.upload_sessions("https://example.invalid", [ref], MAX_REQUEST_BYTES * 2)
+                self.assertEqual(result["uploaded"], 1)
+                sent = post.call_args.args[1]
+                from cadri.upload import bounded_payload
+                bounded, size = bounded_payload(sent)
+                self.assertLessEqual(size, MAX_REQUEST_BYTES)
+                self.assertTrue(bounded["content"].startswith(sample))
+                self.assertIn("truncated by Cadri", bounded["content"])
+
     def test_known_tokens_are_removed_and_the_sentence_stays(self):
         text = f"Use {GITHUB} and {STRIPE} and {OPENAI} and {AWS} for the deploy."
         cleaned = redact(text)

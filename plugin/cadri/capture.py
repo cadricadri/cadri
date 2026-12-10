@@ -129,7 +129,7 @@ def upload(payload: dict) -> None:
         account = binding["user_id"]
     try:
         status, body = post_session(base, payload, UPLOAD_TIMEOUT_SECONDS, account=account)
-    except (OSError, ValueError) as exc:
+    except Exception as exc:
         print(f"cadri: {plugin_version.note(f'could not reach {base}: {exc}')}", file=sys.stderr)
         health.failed(base, "upload", None, "network")
         health.enqueue(base, without_secrets(payload), account)
@@ -138,7 +138,7 @@ def upload(payload: dict) -> None:
     if error == "no_organization" and rebind(base, account):
         try:
             status, body = post_session(base, payload, UPLOAD_TIMEOUT_SECONDS, account=account)
-        except (OSError, ValueError):
+        except Exception:
             status, body = None, {}
         error = health.classify(status, body)
     if status in (200, 201):
