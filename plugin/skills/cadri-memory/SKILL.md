@@ -33,6 +33,6 @@ cadri memory push --human --book personal -m "<the learning>" -m "<what the user
 
 Cadri stamps `Cadri-Session-Id` from the live harness session (or `--session`) so Memories Generated links without you inventing an id. Add a third `-m "Sources: harness:id …"` only when citing a **different** past session (required for seed/join lessons from the seed window).
 
-Commit each learning before you edit the next. The subject, body, and `Sources:` rules are in `references/maintain.md` under How to write the commit. `push` commits only this session's files, rebases, and pushes. If it reports a conflict, load the `cadri-memory-repair` skill. If it says the server was not reachable, the commit is saved and Cadri pushes it after the turn. Never run `git commit`, `git push`, or `git reset` in a book yourself.
+Commit each learning before you edit the next. The subject, body, and `Sources:` rules are in `references/maintain.md` under How to write the commit. `push` commits only this session's files, rebases, and pushes. If it reports a conflict, load `cadri-memory-repair` and resolve what repo evidence settles before asking the user. For a saved offline commit, let Cadri retry after the turn; if the server is back, retry once. For other errors, check `cadri memory status` and follow the repair skill's safe retry steps. Never run `git commit`, `git push`, or `git reset` in a book yourself.
 
 If no Cadri memory context is in your conversation (for example the session-start hook did not run), run `cadri memory context` and read its output.

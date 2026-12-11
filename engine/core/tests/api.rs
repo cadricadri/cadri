@@ -199,6 +199,22 @@ async fn metrics_record_http_and_page_load_without_raw_ids() {
     let (status, _, _) = send(
         &app,
         post_json(
+            "/api/telemetry/plugin/failure",
+            &json!({
+                "command": "memory_push",
+                "status": 404,
+                "error": "client_error",
+                "reason": "not-a-real-reason",
+                "recovery": "private command"
+            }),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(
+        &app,
+        post_json(
             "/api/telemetry/client",
             &json!({ "path": "/api/telemetry/page", "duration_ms": 1 }),
             &[],
@@ -270,6 +286,22 @@ async fn metrics_record_http_and_page_load_without_raw_ids() {
         &app,
         post_json(
             "/api/telemetry/plugin/failure",
+            &json!({
+                "command": "memory_push",
+                "status": null,
+                "error": "network",
+                "reason": "offline_queued",
+                "recovery": "automatic_retry"
+            }),
+            &[("x-cadri-plugin-version", "0.3.1")],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            "/api/telemetry/plugin/failure",
             &json!({ "command": "rm -rf", "status": 500, "error": "server_error" }),
             &[],
         ),
@@ -280,10 +312,16 @@ async fn metrics_record_http_and_page_load_without_raw_ids() {
     let (status, body) = send_text(&app, get_request("/metrics", &[])).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains(
-        "cadri_plugin_failures_total{command=\"upload\",error=\"unauthorized\",status_class=\"4xx\",synthetic=\"false\",version=\"0.3.0\"} 1"
+        "cadri_plugin_failures_total{command=\"upload\",error=\"unauthorized\",reason=\"other\",status_class=\"4xx\",synthetic=\"false\",version=\"0.3.0\"} 1"
     ));
     assert!(body.contains(
-        "cadri_plugin_failures_total{command=\"refresh\",error=\"other\",status_class=\"network\",synthetic=\"true\",version=\"unknown\"} 1"
+        "cadri_plugin_failures_total{command=\"refresh\",error=\"other\",reason=\"other\",status_class=\"network\",synthetic=\"true\",version=\"unknown\"} 1"
+    ));
+    assert!(body.contains(
+        "cadri_plugin_failures_total{command=\"memory_push\",error=\"client_error\",reason=\"other\",status_class=\"4xx\",synthetic=\"false\",version=\"unknown\"} 1"
+    ));
+    assert!(body.contains(
+        "cadri_plugin_failures_total{command=\"memory_push\",error=\"network\",reason=\"offline_queued\",status_class=\"network\",synthetic=\"false\",version=\"0.3.1\"} 1"
     ));
     assert!(body.contains("cadri_synthetic_upload_last_success_timestamp_seconds 1"));
     assert!(body.contains("cadri_http_in_flight "));
@@ -297,6 +335,7 @@ async fn metrics_record_http_and_page_load_without_raw_ids() {
     assert!(body.contains("version=\"other\""));
     assert!(!body.contains("secret-session"));
     assert!(!body.contains("user@example.com"));
+    assert!(!body.contains("private command"));
 }
 
 #[tokio::test]

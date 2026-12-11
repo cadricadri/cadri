@@ -112,7 +112,7 @@ cadri memory push --agent cadri-memory-join --book <team|personal> -m "<the lear
 
 Do not pass `--human`. On Cursor, publish each file with `cadri memory write <path> --file <workspace-file> --agent cadri-memory-join --scope <team|personal>` and the same `-m` paragraphs, including the `Sources:` `-m` when sessions justify the learning. On other harnesses, edit the clone and `cadri memory push` instead of `cadri memory write`. Leave `--session` unset so this join turn is not stored as the source.
 
-Each push lands on the shared branch your teammates already have. Exit status 3 means a conflict: follow `cadri-memory-repair`, then `cadri memory push --continue --book <team|personal>`, then the next learning.
+Each push lands on the shared branch your teammates already have. Exit status 3 means a conflict: follow `cadri-memory-repair`, resolve what repo evidence settles, then run `cadri memory push --continue --book <team|personal>` before the next learning. For other push errors, check `cadri memory status`, follow the repair skill's safe retry steps, and do not continue until the learning is pushed or safely queued locally.
 
 Do not launch `cadri-memory-keeper`. Push each learning before you stop, so the quiet hook does not publish the files under a generic message.
 

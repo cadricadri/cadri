@@ -106,6 +106,25 @@ class BookTests(BooksTestCase):
 
 
 class PushTests(BooksTestCase):
+    def test_push_to_an_uncloned_book_is_an_error(self):
+        missing = bk.Book(BASE, "org1", "u1", "team", project_id="proj_missing")
+        logs = Logs()
+        self.assertEqual(push.push_book(missing, caller(), "x", log=logs), 1)
+        self.assertIn("no cloned team book", logs.text())
+
+    def test_successful_noop_reports_that_there_was_nothing_to_push(self):
+        logs = Logs()
+        self.assertEqual(push.push_book(self.team, caller(), None, log=logs), 0)
+        self.assertIn("nothing to push", logs.text())
+
+    def test_recent_edits_owned_by_another_session_are_reported_as_deferred(self):
+        self.write(self.team, "fresh.md", "still being edited\n")
+        edits.record(self.team, "fresh.md", "another-session", "main", "codex")
+        logs = Logs()
+        self.assertEqual(push.push_book(self.team, caller(), None, log=logs), push.EXIT_DEFERRED)
+        self.assertIn("recent edits remain uncommitted", logs.text())
+        self.assertEqual(push.changed_paths(self.team), ["fresh.md"])
+
     def test_a_learning_message_keeps_the_story_and_the_author_trailers(self):
         self.write(self.team, "operations/deploys.md", "Wednesday.\n")
         edits.record(self.team, "operations/deploys.md", "s1", "cadri-memory-seed", "cursor")
@@ -171,7 +190,7 @@ class PushTests(BooksTestCase):
         path = self.write(self.team, "busy.md", "overwrite\n")
         os.utime(path, (edit.at + 5, edit.at + 5))
         logs = Logs()
-        self.assertEqual(push.push_book(self.team, caller(), "Mine", log=logs), 0, logs.text())
+        self.assertEqual(push.push_book(self.team, caller(), "Mine", log=logs), push.EXIT_DEFERRED, logs.text())
         self.assertIn("busy.md", push.changed_paths(self.team))
         self.assertEqual(push.ahead_count(self.team), 0)
         self.assertNotIn("pushed", logs.text())
@@ -271,11 +290,19 @@ class PushTests(BooksTestCase):
         with mock.patch.object(bk.Book, "remote", property(lambda book: "/nonexistent/team.git")):
             run_git(self.team.path, "remote", "set-url", "origin", "/nonexistent/team.git")
             self.assertEqual(push.push_book(self.team, caller(), "Later", log=logs), 0)
-        self.assertIn("Cadri pushes it after this turn", logs.text())
+        self.assertIn("Cadri will retry after this turn", logs.text())
         self.assertEqual(push.ahead_count(self.team), 1)
         run_git(self.team.path, "remote", "set-url", "origin", str(self.remotes / "team.git"))
         self.assertEqual(push.sweep(self.team, "claude", log=logs), 0, logs.text())
         self.assertEqual(self.remote_file("team", "later.md"), "later")
+
+    def test_offline_push_with_no_saved_work_is_a_visible_failure(self):
+        logs = Logs()
+        with mock.patch.object(bk.Book, "remote", property(lambda book: "/nonexistent/team.git")):
+            run_git(self.team.path, "remote", "set-url", "origin", "/nonexistent/team.git")
+            self.assertEqual(push.push_book(self.team, caller(), "Nothing", log=logs), 1)
+        self.assertIn("could not reach the server", logs.text())
+        self.assertEqual(push.ahead_count(self.team), 0)
 
     def test_a_rejected_push_leaves_the_edits_uncommitted(self):
         hook = self.remotes / "team.git" / "hooks" / "pre-receive"
@@ -457,6 +484,19 @@ class CliTests(BooksTestCase):
         self.assertIn("pushed 1 commit to the team book", err)
         self.assertFalse(claim.directory.exists())
         self.assertIn("Claude Code memory keeper", self.remote_log("team"))
+
+    def test_failed_memory_push_keeps_the_digest_claim(self):
+        from cadri.memory import digests
+
+        digests.save("claude", "s1", "From now on, remember the deployment rule.", "Reply", 0, [])
+        claim = digests.gate("s9", now=time.time() + 3 * 3600) or self.fail("expected an orphan claim")
+        with mock.patch("cadri.cli.push.push_book", return_value=1):
+            code, _, _ = self.cli(
+                "memory", "push", "--agent", "cadri-memory-keeper", "--session", "s1", "--harness", "claude",
+                "--digest", str(claim.file), "-m", "Record it",
+            )
+        self.assertEqual(code, 1)
+        self.assertTrue(claim.directory.exists())
 
     def test_memory_push_human_uses_the_cached_identity(self):
         self.write(self.personal, "prefs.md", "Tabs.\n")

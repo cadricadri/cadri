@@ -106,7 +106,7 @@ cadri memory write <path> --file <workspace-file> --agent cadri-memory-seed --sc
 
 On other harnesses, edit the clone and `cadri memory push` instead of `cadri memory write`. Leave `--session` unset.
 
-Exit status 3 means a conflict: follow `cadri-memory-repair`, then `cadri memory push --continue --book <team|personal>`, then the next learning.
+Exit status 3 means a conflict: follow `cadri-memory-repair`, resolve what repo evidence settles, then run `cadri memory push --continue --book <team|personal>` before the next learning. For other push errors, check `cadri memory status`, follow the repair skill's safe retry steps, and do not continue until the learning is pushed or safely queued locally.
 
 Do not launch `cadri-memory-keeper`. Push each learning before you stop, so the quiet hook does not publish the files under a generic message.
 

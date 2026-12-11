@@ -50,7 +50,7 @@ class BooksTestCase(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name).resolve()
         env = {key: value for key, value in os.environ.items() if not key.startswith(("CADRI_", "CLAUDE_"))}
-        env.update({"CADRI_HOME": str(self.tmp / "home"), "CADRI_URL": BASE, "CADRI_API_TOKEN": TOKEN})
+        env.update({"CADRI_HOME": str(self.tmp / "home"), "CADRI_URL": BASE, "CADRI_API_TOKEN": TOKEN, "CADRI_NO_TELEMETRY": "1"})
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)

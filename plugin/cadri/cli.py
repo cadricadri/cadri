@@ -810,8 +810,17 @@ def memory_push(args: argparse.Namespace) -> int:
     if args.abort or args.resume:
         status = 0
         for book in books:
-            if repair.active(book):
-                status = max(status, (push.abort if args.abort else push.resume)(book, log=err))
+            result = (push.abort if args.abort else push.resume)(book, log=err)
+            if result == push.EXIT_CONFLICT:
+                push.report_failure("conflict", 409, "client_error", "repair")
+                status = push.EXIT_CONFLICT
+            elif result and status != push.EXIT_CONFLICT:
+                reason = "repair_failed" if args.resume else "busy"
+                telemetry.report_failure(
+                    "memory_push", 500 if args.resume else 423,
+                    "server_error" if args.resume else "other", reason, "retry",
+                )
+                status = result
         return status
     base = auth.server_url(args.url)
     human = human_author(base) if args.human else None
@@ -819,10 +828,18 @@ def memory_push(args: argparse.Namespace) -> int:
     message = join_commit_message(args.message)
     status = 0
     for book in books:
-        status = max(status, push.push_book(book, caller, message, log=err))
-    if args.digest and status != push.EXIT_CONFLICT:
+        result = push.push_book(book, caller, message, log=err)
+        if result == push.EXIT_CONFLICT:
+            status = push.EXIT_CONFLICT
+        elif status != push.EXIT_CONFLICT and result not in (0, push.EXIT_DEFERRED):
+            status = result
+        elif status == 0 and result == push.EXIT_DEFERRED:
+            status = push.EXIT_DEFERRED
+    if args.digest and status == 0:
         digests.finish(args.digest)
-    return status
+    # Recent edits still owned by another live session are left for the Stop sweep.
+    # Keep any digest pending, but don't turn this automatic wait into a user-visible error.
+    return 0 if status == push.EXIT_DEFERRED else status
 
 
 def memory_context(args: argparse.Namespace) -> int:
@@ -891,7 +908,10 @@ def cmd_mcp(_: argparse.Namespace) -> int:
 def memory_sync(args: argparse.Namespace) -> int:
     status = 0
     for book in selected_books(args.scope, args.url, project_id=memory_project_id(args)):
-        status = max(status, sync.pull(book, quiet=args.quiet))
+        result = sync.pull(book, quiet=args.quiet)
+        if result:
+            telemetry.report_failure("memory_sync", 503, "server_error", "sync_failed", "retry")
+            status = max(status, result)
     return status
 
 
@@ -915,6 +935,7 @@ def cmd_memory(args: argparse.Namespace) -> int:
         if action == "clone":
             bk.ensure_clone(book)
             if sync.pull(book, quiet=True):
+                telemetry.report_failure("memory_clone", 503, "server_error", "clone_failed", "retry")
                 return 1
             print(book.path)
             return 0
@@ -934,6 +955,20 @@ def cmd_memory(args: argparse.Namespace) -> int:
                 book, args.path, content, join_commit_message(args.message) or "", args.agent, args.session
             )
     except bk.MemoryFailure as exc:
+        if action == "push":
+            message = str(exc).lower()
+            if "requires a project" in message:
+                telemetry.report_failure("memory_push", 400, "client_error", "no_project", "user_action")
+            elif getattr(args, "resume", False):
+                telemetry.report_failure("memory_push", 500, "server_error", "repair_failed", "retry")
+            else:
+                reason = "rollback_failed" if "rollback" in message else "publish_failed"
+                recovery = "user_action" if reason == "rollback_failed" else "retry"
+                telemetry.report_failure("memory_push", 500, "server_error", reason, recovery)
+        elif action == "sync":
+            telemetry.report_failure("memory_sync", 503, "server_error", "sync_failed", "retry")
+        elif action in ("clone", "path"):
+            telemetry.report_failure("memory_clone", 503, "server_error", "clone_failed", "retry")
         err(f"cadri: {exc}")
         return exc.code
     raise CliError(f"unknown memory command {action}")

@@ -166,6 +166,39 @@ const PLUGIN_FAILURE_ERRORS: &[&str] = &[
     "other",
 ];
 
+/// Bounded diagnostics for the plugin memory flow. Keep this low-cardinality:
+/// values become Prometheus labels and are accepted on a public endpoint.
+const PLUGIN_FAILURE_REASONS: &[&str] = &[
+    "no_project",
+    "no_cloned_book",
+    "invalid_book",
+    "busy",
+    "offline_queued",
+    "offline_no_work",
+    "rejected",
+    "conflict",
+    "moving_target",
+    "publish_failed",
+    "commit_failed",
+    "rollback_failed",
+    "repair_pending",
+    "repair_failed",
+    "sweep_skipped",
+    "clone_failed",
+    "sync_failed",
+    "other",
+];
+const PLUGIN_FAILURE_RECOVERY: &[&str] = &[
+    "automatic_retry",
+    "clone_book",
+    "edit_book",
+    "retry",
+    "repair",
+    "inspect_status",
+    "user_action",
+    "none",
+];
+
 /// Errors kept as `cadri_auth_failures_total` labels. Anything else is `other`.
 const AUTH_ERRORS: &[&str] = &[
     "unauthorized",
@@ -324,7 +357,7 @@ fn metrics() -> &'static Metrics {
                 "cadri_plugin_failures_total",
                 "Failures the plugin reported itself, including ones that never reached the engine.",
             ),
-            &["command", "status_class", "error", "version", "synthetic"],
+            &["command", "status_class", "error", "reason", "version", "synthetic"],
         )
         .expect("plugin failures");
         let synthetic_upload = IntGauge::new(
@@ -824,6 +857,10 @@ struct PluginFailure {
     /// HTTP status the plugin got, or none for a network error.
     status: Option<u16>,
     error: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    recovery: Option<String>,
 }
 
 /// Public like the timing post: the failure being reported may be that the
@@ -849,6 +886,16 @@ async fn plugin_failure(request: Request) -> StatusCode {
         Some(code) => self::status_class(code),
         None => "network",
     };
+    let reason = body
+        .reason
+        .as_deref()
+        .map(plugin_failure_reason)
+        .unwrap_or("other");
+    let recovery = body
+        .recovery
+        .as_deref()
+        .map(plugin_failure_recovery)
+        .unwrap_or("none");
     let version = plugin_for_log().unwrap_or_else(|| "unknown".to_string());
     metrics()
         .plugin_failures
@@ -856,6 +903,7 @@ async fn plugin_failure(request: Request) -> StatusCode {
             command,
             status_class,
             plugin_failure_error(&body.error),
+            reason,
             &version,
             if synthetic { "true" } else { "false" },
         ])
@@ -863,13 +911,29 @@ async fn plugin_failure(request: Request) -> StatusCode {
     log_with(
         Some(&version),
         format!(
-            "plugin reported failure command={command} status={} error={}",
+            "plugin reported failure command={command} status={} error={} reason={reason} recovery={recovery}",
             body.status
                 .map_or("none".to_string(), |code| code.to_string()),
             plugin_failure_error(&body.error)
         ),
     );
     StatusCode::NO_CONTENT
+}
+
+fn plugin_failure_reason(reason: &str) -> &'static str {
+    PLUGIN_FAILURE_REASONS
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == reason)
+        .unwrap_or("other")
+}
+
+fn plugin_failure_recovery(recovery: &str) -> &'static str {
+    PLUGIN_FAILURE_RECOVERY
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == recovery)
+        .unwrap_or("none")
 }
 
 fn plugin_failure_error(error: &str) -> &'static str {

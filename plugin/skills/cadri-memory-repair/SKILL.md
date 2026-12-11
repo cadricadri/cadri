@@ -7,9 +7,9 @@ description: Resolves a Cadri memory push conflict or a memory book that will no
 
 A memory book is a git clone shared by every agent session on this machine. Cadri resolves conflicts in a separate scratch worktree so the shared clone stays usable while you work. Never resolve conflicts in the shared clone, and never run `git push`, `git reset`, `git stash`, or `git rebase` there yourself.
 
-**Input.** `cadri memory push` printed a worktree path and the conflicted files, or `cadri memory status` shows a repair in progress or a clone that needs re-cloning.
+**Input.** `cadri memory push` reported a conflict or failure, or `cadri memory status` shows a repair in progress or a clone that needs re-cloning.
 
-**Stop.** The conflict needs the user's judgment. Abort, then tell them which files conflict and what each side says.
+Resolve clear conflicts and retry safe transient failures yourself. Ask the user only when the two sides encode incompatible facts or choices that the repo cannot settle.
 
 **Output.** What you resolved, which files, and anything you left for the user.
 
@@ -26,8 +26,9 @@ It lists each book's state: clean, unpushed commits, a repair in progress (with 
 `cadri memory push` printed the worktree path and the conflicted files, for example `~/.cadri/memory/<host>/<org>/team.repair`. In that worktree, for each conflicted file:
 
 1. Read the whole file, including both sides between `<<<<<<<`, `=======`, and `>>>>>>>`.
-2. Write the merged result. Keep a fact from either side when both can be true. When one side replaces the other, keep the replacement and drop the old line. Apply the file rules and "How to write it" in `cadri-memory/references/maintain.md`. Skip that file's instruction to load this skill; you are already here. Remove every conflict marker.
-3. Keep the frontmatter valid: `MEMORY.md` indexes have none; every other file has exactly `name` and `description`.
+2. Keep facts from both sides when they can both be true. When one side clearly corrects stale information, keep the correction. If both sides make mutually exclusive claims and repo evidence cannot decide, preserve both in your report and ask the user which is right.
+3. Apply the file rules and "How to write it" in `cadri-memory/references/maintain.md`. Skip that file's instruction to load this skill; you are already here. Remove every conflict marker.
+4. Keep the frontmatter valid: `MEMORY.md` indexes have none; every other file has exactly `name` and `description`.
 
 Then continue from anywhere:
 
@@ -47,6 +48,9 @@ The unpushed commits stay in the shared clone, and Cadri retries them later. Use
 
 ## Other problems
 
-- **Book missing or unreadable:** `cadri memory sync --scope team` clones it again; an unreadable clone is moved aside first, never deleted.
-- **Not signed in:** ask the user to run `cadri login`, or to open the sign-in link Cadri showed.
-- **Server not reachable:** nothing to repair; commits are pushed once it is.
+- **Book missing:** run `cadri memory clone --scope team` (or `personal`) and retry the push once.
+- **Recent edits are still active:** leave them alone; the Stop sweep will retry after they are quiet. Do not spin on the deferral message.
+- **Server not reachable:** confirm `cadri memory status` shows the commit is saved locally. If the server is available now, retry once; otherwise let the next sweep publish it.
+- **Busy book:** wait briefly and retry once.
+- **Rejected push or invalid book:** inspect the command's validation output and `cadri memory status`; fix the stated issue, then retry once. Never run git commit/reset/push yourself.
+- **Not signed in:** if the command gives a sign-in link, complete it; otherwise ask the user to run `cadri login`.

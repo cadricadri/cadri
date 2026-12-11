@@ -20,6 +20,7 @@ import sys
 import time
 from dataclasses import dataclass
 
+from .. import telemetry
 from ..secrets import redact
 from ..state import LockTimeout, locked
 from . import edits, repair
@@ -35,6 +36,7 @@ from .books import (
 from .layout import TEAM_AREAS, team_area
 
 EXIT_CONFLICT = 3
+EXIT_DEFERRED = 4
 QUIET_SECONDS = 120
 LOCK_SECONDS = 30
 PUSH_ATTEMPTS = 3
@@ -221,8 +223,8 @@ def commit(book: Book, paths: list[str], message: str, author: Author, session: 
             continue
         try:
             original = file.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
+        except (OSError, UnicodeDecodeError) as exc:
+            raise MemoryFailure(f"could not read {path} before committing it: {exc}") from exc
         cleaned = redact(original)
         if cleaned != original:
             file.write_text(cleaned, encoding="utf-8")
@@ -304,10 +306,13 @@ def publish_locked(book: Book, log=print) -> int:
                 return EXIT_CONFLICT
         pushed = git(book, "push", "--quiet", "origin", f"{head}:refs/heads/main", network=True, check=False)
         if pushed.returncode == 0:
-            git(book, "fetch", "--quiet", "origin", "main", network=True, check=False)
+            refreshed = git(book, "fetch", "--quiet", "origin", "main", network=True, check=False)
             if moved:
                 catch_up(book)
-            record_sync(book)
+            if refreshed.returncode == 0:
+                record_sync(book)
+            else:
+                log(f"cadri: pushed the {book.label} book, but could not refresh its local tracking ref; sync it later")
             return 0
         reason = classify_push_error(pushed.stderr + pushed.stdout)
         if reason == "offline":
@@ -318,14 +323,22 @@ def publish_locked(book: Book, log=print) -> int:
     return 1
 
 
+def report_failure(reason: str, status: int | None, error: str, recovery: str) -> None:
+    telemetry.report_failure("memory_push", status, error, reason, recovery)
+
+
 def push_book(book: Book, caller: Caller, message: str | None, log=print) -> int:
     if not book.cloned():
-        return 0
+        project = f" for project {book.project_id!r}" if book.project_id else ""
+        log(f"cadri: no cloned {book.label} book{project}; run `cadri memory clone` first")
+        report_failure("no_cloned_book", 404, "client_error", "clone_book")
+        return 1
     try:
         with locked(book.lock_path, timeout=LOCK_SECONDS):
             return push_locked(book, caller, message, log)
     except LockTimeout:
         log(f"cadri: the {book.label} book is busy (another push or sync); try again in a moment")
+        report_failure("busy", 423, "other", "retry")
         return 1
 
 
@@ -337,40 +350,82 @@ def push_locked(book: Book, caller: Caller, message: str | None, log) -> int:
         log(f"cadri: not pushed; fix these in the {book.label} book first:")
         for issue in issues:
             log(f"  {issue}")
+        report_failure("invalid_book", 400, "client_error", "edit_book")
         return 1
     made = 0
     latest = edits.latest(book)
     ordered = sorted(groups.items(), key=lambda item: item[0] != caller.session)
-    for owner, paths in ordered:
-        if caller.human is not None and owner == caller.session:
-            author = caller.human
-        elif owner == caller.session:
-            author = robot(caller.harness, caller.agent)
-        else:
-            edit = latest.get(paths[0])
-            author = robot(edit.harness if edit else caller.harness, normalize_agent(edit.agent if edit else None))
-        text = message if (message and owner == caller.session) else subject_for(paths)
-        if owner not in (None, caller.session):
-            text = f"{subject_for(paths)}\n\nLeft uncommitted by session {owner}."
-        if commit(book, paths, text, author, owner):
-            made += 1
-    if repair.active(book):
+    try:
+        for owner, paths in ordered:
+            if caller.human is not None and owner == caller.session:
+                author = caller.human
+            elif owner == caller.session:
+                author = robot(caller.harness, caller.agent)
+            else:
+                edit = latest.get(paths[0])
+                author = robot(edit.harness if edit else caller.harness, normalize_agent(edit.agent if edit else None))
+            text = message if (message and owner == caller.session) else subject_for(paths)
+            if owner not in (None, caller.session):
+                text = f"{subject_for(paths)}\n\nLeft uncommitted by session {owner}."
+            if commit(book, paths, text, author, owner):
+                made += 1
+    except MemoryFailure as exc:
         if made:
-            log(f"cadri: committed in the {book.label} book; a repair is in progress, so it is not pushed yet")
+            reset = git(book, "reset", "--mixed", "--quiet", f"HEAD~{made}", check=False)
+            if reset.returncode != 0:
+                raise MemoryFailure(
+                    f"partial commits could not be rolled back in the {book.label} book; inspect `cadri memory status` ({exc})"
+                ) from exc
+        raise
+    if repair.active(book):
+        report_failure("repair_pending", 409, "client_error", "repair")
+        if made:
+            log(f"cadri: committed in the {book.label} book; a repair is in progress, so it remains queued")
+        else:
+            log(f"cadri: the {book.label} book has a repair in progress; pending commits remain queued")
         return 0
+    pending_before = ahead_count(book)
     try:
         status = publish_locked(book, log)
     except Offline:
-        if made:
-            log(f"cadri: committed in the {book.label} book; the server was not reachable, so Cadri pushes it after this turn")
-        return 0
+        if made or ahead_count(book):
+            log(f"cadri: the server was not reachable; commits are saved in the {book.label} book and Cadri will retry after this turn")
+            report_failure("offline_queued", None, "network", "automatic_retry")
+            return 0
+        log(f"cadri: could not reach the server; no {book.label} book changes were committed")
+        report_failure("offline_no_work", None, "network", "retry")
+        return 1
     except Rejected as exc:
         if made:
-            git(book, "reset", "--mixed", "--quiet", f"HEAD~{made}", check=False)
+            reset = git(book, "reset", "--mixed", "--quiet", f"HEAD~{made}", check=False)
+            if reset.returncode != 0:
+                log(f"cadri: the server rejected the {book.label} book push and local commits could not be undone; your edits remain in the clone:\n{reset.stderr.strip()}")
+                report_failure("rollback_failed", 500, "server_error", "user_action")
+                return 1
         log(f"cadri: the server rejected the {book.label} book push; your edits are uncommitted again:\n{exc}")
+        report_failure("rejected", 409, "client_error", "inspect_status")
         return 1
+    except MemoryFailure as exc:
+        if made:
+            log(f"cadri: committed in the {book.label} book, but publishing failed; commits remain queued for retry:\n{exc}")
+            report_failure("publish_failed", 500, "server_error", "automatic_retry")
+            return 1
+        raise
+    if status == EXIT_CONFLICT:
+        report_failure("conflict", 409, "client_error", "repair")
+    elif status != 0:
+        report_failure("moving_target", 503, "server_error", "retry")
     if status == 0 and made:
         log(f"cadri: pushed {made} commit{'s' if made > 1 else ''} to the {book.label} book")
+    elif status == 0:
+        changed = changed_paths(book)
+        if pending_before:
+            log(f"cadri: pushed {pending_before} previously queued commit{'s' if pending_before > 1 else ''} to the {book.label} book")
+        elif changed:
+            log(f"cadri: no eligible edits to push in the {book.label} book yet; recent edits remain uncommitted")
+            return EXIT_DEFERRED
+        else:
+            log(f"cadri: nothing to push to the {book.label} book")
     return status
 
 
@@ -400,11 +455,28 @@ def sweep(book: Book, harness: str | None, log=print) -> int:
                 else:
                     groups.setdefault(edit.session if edit else None, []).append(path)
             if rewritten:
-                kept = [path for path in rewritten if not problems(book, [path])]
+                kept = []
+                for path in rewritten:
+                    issues = problems(book, [path])
+                    if issues:
+                        for issue in issues:
+                            log(f"cadri: sweep left {issue} uncommitted in the {book.label} book")
+                        report_failure("sweep_skipped", 400, "client_error", "edit_book")
+                    else:
+                        kept.append(path)
                 if kept:
                     commit(book, kept, subject_for(kept), robot(harness, "main"), None)
             for owner, paths in groups.items():
-                paths = [path for path in paths if not problems(book, [path])]
+                valid = []
+                for path in paths:
+                    issues = problems(book, [path])
+                    if issues:
+                        for issue in issues:
+                            log(f"cadri: sweep left {issue} uncommitted in the {book.label} book")
+                        report_failure("sweep_skipped", 400, "client_error", "edit_book")
+                    else:
+                        valid.append(path)
+                paths = valid
                 if paths:
                     edit = latest.get(paths[0])
                     author = robot(edit.harness if edit else harness, normalize_agent(edit.agent if edit else None))
@@ -413,9 +485,11 @@ def sweep(book: Book, harness: str | None, log=print) -> int:
                 return 0
             return publish_locked(book, log)
     except LockTimeout:
+        log(f"cadri: {book.label} book is busy; sweep deferred until a later turn")
         return 0
     except (Offline, Rejected) as exc:
         log(f"cadri: {book.label} book not pushed: {exc}")
+        report_failure("publish_failed", None, "network", "automatic_retry")
         return 1
 
 
@@ -424,10 +498,12 @@ def ahead_count(book: Book) -> int:
         return 0
     spec = "origin/main..HEAD" if has_remote_main(book) else "HEAD"
     result = git(book, "rev-list", "--count", spec, check=False)
+    if result.returncode != 0:
+        raise MemoryFailure(f"could not determine unpushed commits in the {book.label} book: {result.stderr.strip()}")
     try:
         return int(result.stdout.strip())
-    except ValueError:
-        return 0
+    except ValueError as exc:
+        raise MemoryFailure(f"git returned an invalid unpushed commit count for the {book.label} book") from exc
 
 
 def resume(book: Book, log=print) -> int:
@@ -465,6 +541,9 @@ def resume(book: Book, log=print) -> int:
 
 
 def abort(book: Book, log=print) -> int:
+    if not repair.active(book):
+        log(f"cadri: no repair in progress for the {book.label} book")
+        return 0
     try:
         with locked(book.lock_path, timeout=LOCK_SECONDS):
             repair.remove(book)

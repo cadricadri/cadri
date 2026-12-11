@@ -59,7 +59,13 @@ class MemoryEngineTests(unittest.TestCase):
     def use_home(self, name: str) -> None:
         env = mock.patch.dict(
             os.environ,
-            {"CADRI_HOME": str(Path(self.tmp.name) / name), "CADRI_URL": ENGINE, "CADRI_API_TOKEN": "", "CADRI_SESSION_ID": f"s-{name}"},
+            {
+                "CADRI_HOME": str(Path(self.tmp.name) / name),
+                "CADRI_URL": ENGINE,
+                "CADRI_API_TOKEN": "",
+                "CADRI_SESSION_ID": f"s-{name}",
+                "CADRI_NO_TELEMETRY": "",
+            },
         )
         env.start()
         self.addCleanup(env.stop)
@@ -128,6 +134,23 @@ class MemoryEngineTests(unittest.TestCase):
         (user_path / f"me-{self.suffix}.md").write_text("x\n")
         self.assertEqual(self.cli("push", "--book", "personal", "-m", "mine")[0], 0)
         self.assertFalse((user_path.parent / "team" / f"me-{self.suffix}.md").exists())
+
+    def test_push_to_uncloned_project_fails_loudly_and_unbound_push_still_errors(self):
+        # A path is not a project id. It resolves to a different, uncloned book;
+        # push must not report that no-op as success.
+        bogus_project = str(Path(self.tmp.name) / "repo")
+        code, _, err = self.cli(
+            "push", "--book", "team", "--agent", "test", "-m", "should fail", "--project", bogus_project
+        )
+        self.assertEqual(code, 1, err)
+        self.assertIn("no cloned team book", err)
+        self.assertIn(bogus_project, err)
+        with urllib.request.urlopen(f"{ENGINE}/metrics", timeout=15) as response:
+            self.assertIn('reason="no_cloned_book"', response.read().decode())
+
+        code, _, err = self.cli("push", "--book", "team", "--agent", "test", "-m", "should fail")
+        self.assertEqual(code, 1, err)
+        self.assertIn("team book requires a project", err)
 
     def test_edit_api_write_still_works(self):
         book = bk.open_book("team", project_id=self.project_id)
